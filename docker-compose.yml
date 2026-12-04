@@ -1,0 +1,28 @@
+# 本地 Demo 依赖：第一步只起 PostgreSQL 16（第 16 章 16.2）
+# Redis / MinIO 不在 Demo 范围：队列用进程内 asyncio，产物落 ./data/artifacts
+name: gdc
+
+services:
+  postgres:
+    # PG16 + pgvector，后续检索步骤不必换镜像
+    # 拉不动官方镜像时，用 .env 覆盖成镜像站地址（见 .env.example）
+    image: ${GDC_PG_IMAGE:-pgvector/pgvector:pg16}
+    container_name: gdc-postgres
+    environment:
+      POSTGRES_DB: gdc
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: gdc
+      TZ: Asia/Shanghai
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d gdc"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  pgdata:

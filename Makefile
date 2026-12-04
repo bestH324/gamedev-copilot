@@ -1,0 +1,40 @@
+PY ?= python
+COMPOSE ?= docker compose
+
+.DEFAULT_GOAL := help
+
+.PHONY: help up down logs install migrate api test lint
+
+help:
+	@echo "make up       起本地依赖（PG16）"
+	@echo "make down     停本地依赖"
+	@echo "make install  安装项目与开发依赖"
+	@echo "make migrate  执行数据库迁移"
+	@echo "make api      起 API（带热重载）"
+	@echo "make test     跑单元测试"
+	@echo "make lint     ruff + mypy"
+
+up:
+	$(COMPOSE) up -d postgres
+
+down:
+	$(COMPOSE) down
+
+logs:
+	$(COMPOSE) logs -f postgres
+
+install:
+	$(PY) -m pip install -e ".[dev]"
+
+migrate:
+	$(PY) -m alembic upgrade head
+
+api:
+	$(PY) -m uvicorn api.main:app --reload --loop shared.eventloop:selector_loop_factory --host $${GDC_API_HOST:-127.0.0.1} --port $${GDC_API_PORT:-8080}
+
+test:
+	$(PY) -m pytest
+
+lint:
+	$(PY) -m ruff check .
+	$(PY) -m mypy apps packages
