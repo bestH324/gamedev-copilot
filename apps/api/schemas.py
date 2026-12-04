@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from core.commit import CommitResult
 from core.delivery import DeliveryReport
 from core.gate import GateResult
+from core.metrics import MetricRecordView
 from core.nodeview import EfficiencySummary, NodeCard
 from core.pr import PullRequest
 from core.replay import EventView, TaskView
@@ -404,3 +405,70 @@ class CommitRunResponse(BaseModel):
     commit: CommitResult | None = None
     pr: PullRequest | None = None
     skipped: bool = False
+
+
+class RecordMetricWindowRequest(BaseModel):
+    """`POST /v1/metrics/windows`：把某个窗口的四个数写进 `metric_records`。
+
+    只允许两种入参组合：`window`（如 `7d`，以 `end` 或当前时间为终点），
+    或显式 `start` + `end`（用于补录历史窗口）；只给一端会被拒绝。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: UUID
+    window: str = Field(default="7d", pattern=r"^\d+[dh]$", max_length=8)
+    start: datetime | None = None
+    end: datetime | None = None
+
+
+class MetricWindowResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: UUID
+    window_start: datetime
+    window_end: datetime
+    recorded: int
+    items: list[MetricRecordView] = Field(default_factory=list)
+
+
+class MetricRecordsResponse(BaseModel):
+    """`GET /v1/metrics/records`：按窗口查询已落库的指标记录。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[MetricRecordView] = Field(default_factory=list)
+    total: int = 0
+    limit: int = 200
+
+
+class WorkspaceFileItem(BaseModel):
+    """工作区里的一个文件：磁盘事实 + 索引状态（第十二章左栏）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    size_bytes: int
+    lang: str | None = None
+    indexed: bool = False
+    symbols: int = 0
+
+
+class WorkspaceTreeResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: UUID
+    root: str
+    total: int
+    index_available: bool = True
+    items: list[WorkspaceFileItem] = Field(default_factory=list)
+
+
+class WorkspaceFileContent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    lang: str | None = None
+    size_bytes: int
+    truncated: bool = False
+    text: str

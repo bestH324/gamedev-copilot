@@ -79,3 +79,15 @@ class NodeActionError(Exception):
 class PatchApplyError(Exception):
     """补丁应用不到目标工作区：工作区有未提交改动，或补丁与基线不匹配。"""
 
+
+class MetricInputError(Exception):
+    """指标窗口参数不合法：格式、长度或起止时间矛盾。"""
+
+
+class GoldenSetError(Exception):
+    """Golden Set 缺失、格式不合法或用例不足。"""
+
+
+class WorkspacePathError(Exception):
+    """工作区文件路径不合法：越界、不存在、或不是可预览的文本。"""
+

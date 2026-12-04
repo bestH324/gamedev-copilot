@@ -19,6 +19,7 @@ from core.db import dispose_engine
 from core.demo_project import ensure_demo_repo
 from core.indexer import DbCodeIndexer, IndexStats
 from core.models import Project
+from shared.console import configure_stdio
 from shared.settings import get_settings
 
 DEMO_PROJECT_KEY = "demo"
@@ -59,6 +60,7 @@ def build_index(project_id: str, root: Path) -> IndexStats:
 
 
 def main() -> None:
+    configure_stdio()
     settings = get_settings()
     project_id = ensure_demo_project()
     repo = ensure_demo_repo(settings.demo_repo_dir)

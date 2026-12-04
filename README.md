@@ -2,7 +2,7 @@
 
 需求 → 上下文装配 → 代码生成 → 评审 → 提交 → PR 描述的本地 Demo。
 
-设计文档见仓库外 [`../whole design/`](../whole%20design/)，本仓库按
+设计文档（17 章正文 + 索引）在 [`design/`](design/)，本仓库按
 《第 16 章 本地 Demo 落地路线》逐步实现，每一步都能独立跑起来。
 
 ## 当前进度
@@ -18,7 +18,8 @@
 | 7 | 评审与门禁：R1 解析 diff + R2 三条规则 + R6 报告 + G2 增量静态检查与 hash 匹配 | ✅ |
 | 8 | 提交与 PR：G1 分支 + G3 提交消息 + G4 临时索引提交 + G6 九段式 `PR.md` + TraceID 三处注入 | ✅ |
 | 9 | 界面：三栏工作台 + 12 节点时间线 + 节点详情四 Tab + 重试/跳过/应用补丁 + 交付页 + G7 交付报告 | ✅ |
-| 10–11 | 指标与归因 / 一键演示 | ⬜ |
+| 10 | 指标与归因：四个数 + `metric_records` 窗口 + 10% 异常规则 + 四层归因 + 5 个 Golden 用例 | ✅ |
+| 11 | 一键演示与打磨：`make demo` + 2 个历史任务种子 + README 3 分钟上手 + 自动录屏 | ✅ |
 
 ## 目录结构
 
@@ -35,12 +36,22 @@ gdc/
 │  │                     review.py / review_rules.py（R1/R2）、gate.py（G2）
 │  │                     branch.py / commit_message.py / commit.py / pr.py / git_repo.py
 │  │                     nodeview.py（工作台读模型）、delivery.py（G7 交付报告）
+│  │                     metrics.py / metric_store.py（四个数 + 窗口记录）
+│  │                     attribution.py（四层归因）、golden.py（Golden Set 回归）
 │  └─ chain/             C-Code：N1/N2/N6；C-Review：R1/R2/R6 + G2 门禁
 │                         C-Commit：G1/G3/G4/G6/G7（分支 / 消息 / 提交 / PR / 交付）
 │                         ops.py（界面重试与跳过）
 ├─ migrations/           Alembic；versions/ 下有表结构迁移
+├─ scripts/bootstrap.py  建 .venv 并装依赖（有 uv 用 uv，否则 pip）
+├─ scripts/demo.py       一键演示：环境检查 → PG → 迁移 → 种子 → 历史任务 → 服务 → 开页面
 ├─ scripts/seed.py       种子：demo 项目 + data/demo-repo + 代码索引
+├─ scripts/seed_history.py  2 个历史任务：真跑代码/评审/提交链路
+├─ scripts/seed_metrics.py  第十步演示数据：上周基线 + 本周成功/失败任务
+├─ scripts/demo_record.py   按 16.4 脚本自动点一遍界面并合成 GIF（备份录屏）
 ├─ scripts/dev_openai_stub.py  本地 OpenAI 兼容网关（仅离线联调）
+├─ examples/golden/      Golden Set：清单 + 5 个静态 patch 用例
+├─ docs/demo-walkthrough.gif  备份录屏：按 16.4 脚本自动录的 10 帧演示
+├─ design/               设计文档：17 章正文 + 索引（实现依据）
 ├─ tests/unit/           不需要数据库的单元测试
 ├─ tests/integration/    需要本地 PG 的迁移、约束、StateStore、链路与检索测试
 ├─ alembic.ini
@@ -60,6 +71,7 @@ gdc/
 | `task_events` | 事件日志（唯一事实源） | `(task_id, rev)` 唯一；`idempotency_key` 唯一；`base_rev` 乐观锁 |
 | `code_files` | 代码索引：文件与 sha | `(project_id, path)` 唯一；项目删除级联 |
 | `code_symbols` | 代码索引：符号表 | `fqn` 前缀索引；文件删除级联 |
+| `metric_records` | 指标窗口记录（第十步） | `(project_id, metric_id, window_start, window_end)` 唯一；`metric_id` / `source` CHECK |
 
 Demo 单用户，`teams` 表不建：`projects.team_id` 先留字段、不建外键（ADR-88）。
 枚举值在 `packages/shared/enums.py`，DB 侧是 `text + CHECK`，不建 PG enum 类型。
@@ -103,6 +115,108 @@ curl http://127.0.0.1:8080/health
 
 Windows PowerShell 没有 `make` 时，直接用上面的原生命令；有 make 时可用
 `make up / install / migrate / seed / api / test / lint`。
+
+以上是「手工起环境」的老路径，保留给想看清每一步的人。只想看演示的话，
+下面一条命令就够。
+
+## 一键演示（第十一步）
+
+对应第 16.6 章判据 1（`make demo` 一条命令拉起全部）与判据 8（换机器可复现）。
+
+```bash
+# 干净机器：三条命令
+make bootstrap        # 一次：建 .venv 并装依赖（有 uv 用 uv，否则 pip）
+make demo             # 每次：PG → 迁移 → 种子 → 2 个历史任务 → 服务 → 页面
+```
+
+没有 make（Windows PowerShell 默认没有）时，等价于：
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"     # 等价于 make bootstrap
+python scripts/demo.py      # 等价于 make demo
+```
+
+> `scripts/bootstrap.py` 先看机器上有没有 `uv`：有就用 `uv venv` + `uv pip install`
+> （uv 建的 venv 里没有 pip），没有才回退 `python -m venv` + `pip install`。
+
+`make demo` 就是 `python scripts/demo.py`，六步都带进度和成功标记，任何一步失败
+都会打印下一步该做什么：
+
+| # | 做什么 | 产出 |
+|---|---|---|
+| 1 | 检查环境 | 缺 `.env` 时用 `.env.example` 生成；查 docker / git / 依赖 |
+| 2 | 起 PG16 | `docker compose up -d postgres`，等 5432 真的可连接 |
+| 3 | 建表 | `alembic upgrade head` |
+| 4 | 种子 | demo 项目、`data/demo-repo` 目标仓库、tree-sitter 代码索引 |
+| 5 | 历史任务 ×2 | 真跑 N1/N2/N6 → R1/R2/R6 + G2 → G1/G3/G4/G6（默认 Mock 模型，约 6 秒） |
+| 6 | 起服务 + 开页面 | `http://127.0.0.1:8080/ui/`；`Ctrl+C` 停服务 |
+
+本机实测：第 1–5 步 6 秒左右（首次还要加拉 PG 镜像的时间），第 6 步 1–2 秒健康检查变绿。
+干净机器的整条路径：拉镜像 1–3 分钟 + 装依赖 1–2 分钟 + 数据 6 秒，离 16.6 的
+「30 分钟内跑通」还有很大余量。
+
+起来之后应该看到：
+
+- 左栏「任务」2 条已交付的历史任务（`修复技能冷却负值导致的空引用` L2、
+  `技能冷却为负时按 0 秒显示` L1）+「工作区文件」树；
+- 中间 12 个节点的画布（`N1/N2/N6` → `R1/R2/R6` → `G1/G3/G4/G6` + G7），点节点下钻；
+- 右栏对话：问答模式能解释「这个任务卡在哪 / 下一步干什么」。
+
+常用开关：
+
+```bash
+python scripts/demo.py --no-serve         # 只准备数据，不起服务（CI / 录屏前置）
+python scripts/demo.py --port 8081        # 8080 被占用
+python scripts/demo.py --skip-docker      # 自备 PG16，不碰 docker
+python scripts/demo.py --no-open          # 不自动开浏览器
+python scripts/demo.py --skip-seed        # 库已经有数据，只起服务
+make demo DEMO_ARGS="--port 8081"         # 用 make 传参
+```
+
+停止与清理：`Ctrl+C` 只停 API；`make down` 停 PG。数据在 docker volume
+`gdc_pgdata` 里，`docker compose down -v` 才会删掉。
+
+### 3 分钟上手
+
+| 分钟 | 动作 | 预期画面 |
+|---|---|---|
+| 0:00 | `make demo` | 六步进度打完，浏览器打开工作台 |
+| 0:30 | 左栏点「修复技能冷却负值导致的空引用」 | 中间画布 12 个节点全绿，右上 traceID |
+| 0:50 | 点节点 `N1` | 平滑下钻：概览 / 输入（P0 3 段、P1 1 段、裁 1 段）/ 输出 / 日志 |
+| 1:20 | 返回画布 → 点 `N2` → 「输出」 | 可 `git apply` 的 diff 与 token 数 |
+| 1:50 | 切「交付报告」 | 提交 sha、分支、TraceID、回滚命令、`PR.md` 九段 |
+| 2:20 | 右栏切「新建任务」发一句需求 | 任务卡出现并标 L2，对话回「下一步：点运行代码链路」 |
+| 2:40 | 点「运行代码链路」→「评审与门禁」→「提交与 PR」 | 12 个节点依次变绿，交付页出现新的 TraceID |
+| 3:00 | 顶栏「指标与归因」 | 四个数、异常、四层归因、5 个 Golden 用例 |
+
+完整的 7 步演示脚本见第 16.4 章；本仓库的界面版对照在「界面（第九步）」一节的
+「一次完整点击」里。
+
+### 备份录屏
+
+`docs/demo-walkthrough.gif`（10 帧，约 0.9 MB）是按 16.4 脚本用无头 Edge
+真的点一遍、逐帧截图合成的，不依赖人手也不依赖屏幕录制软件：
+
+```bash
+python scripts/demo_record.py --url http://127.0.0.1:8080/ui/
+python scripts/demo_record.py --tour-only     # 只逛历史任务，不新建
+```
+
+需要服务在跑；合成 GIF 用 `pillow`（已在 `[dev]` 里）。单帧留在 `data/demo-frames/`。
+注意 `--tour-only` 之外的录制会真的建一条任务并提交，属于演示数据，正常现象。
+
+### 常见问题
+
+| 现象 | 处理 |
+|---|---|
+| `docker compose 不可用` | Docker Desktop 没启动；或加 `--skip-docker` 用自备 PG16 |
+| `端口 8080 被别的程序占用` | `--port 8081`；若已有本 Demo 在跑，脚本会直接复用并打开页面 |
+| `缺少依赖：uvicorn …` | 先 `make bootstrap`（或 `pip install -e ".[dev]"`） |
+| `Psycopg cannot use the 'ProactorEventLoop'` | 手动起服务要带 `--loop shared.eventloop:selector_loop_factory`；`make api` / `make demo` 已带 |
+| Windows 没有 make | `winget install ezwinports.make`，或者直接 `python scripts/demo.py` |
+| 控制台中文乱码 | 脚本已按 UTF-8 输出；仍乱码时先 `chcp 65001` |
 
 ## 跑通一个节点（第四步）
 
@@ -755,16 +869,22 @@ http://127.0.0.1:8080/ui/
 
 | 区域 | 内容 | 数据来源 |
 |---|---|---|
-| 左栏 | 新建任务、搜索（标题 / TraceID / 任务号）、状态筛选、最近 50 条 | `GET /v1/tasks` |
-| 中栏 | 任务头（标题/级别/状态/TraceID/rev）+ 12 节点时间线 + 交付页 | `GET /v1/tasks/{id}`、`.../nodes`、`.../delivery` |
-| 右栏 | 节点详情：概览 / 输入 / 输出 / 日志 + 底部操作 | `GET /v1/tasks/{id}/nodes/{node}` |
+| 左栏「工作区」 | 任务搜索（标题 / TraceID / 任务号）、状态筛选、最近 50 条；下方是**工作区文件树 + 文本预览**（绿点=已索引，右侧是符号数）。新建任务不在这里，改到右侧对话的「新建任务」模式 | `GET /v1/tasks`、`GET /v1/projects/{id}/files`、`.../files/content` |
+| 中栏「节点」 | 任务头（标题/级别/状态/TraceID/rev）+ 12 节点**画布**（按链路分组、节点间带箭头）+ 交付页；点节点在**同一区域下钻**到详情四 Tab | `GET /v1/tasks/{id}`、`.../nodes`、`.../delivery` |
+| 右栏「对话」 | 本地规则应答：卡在哪 / 下一步 / 门禁 / 直接说节点号；快捷问题与「运行、评审」一键触发 | 只读事件流与节点数据，**不调模型** |
 
+- 三栏宽度**可拖拽调节**：拖动分隔条，双击复位，聚焦后用 `←` `→` 微调、`Home` 复位；
+  宽度写进 `localStorage`（键 `gdc.layout`），刷新后保持；
+- 节点内容**只在中间出现**：点节点卡后画布淡出左移、节点详情从右侧滑入（300ms，
+  `prefers-reduced-motion` 下自动关闭），顶部面包屑「任务 / 链路 / 节点」与
+  「返回画布」回到原滚动位置；
 - 节点卡按链路分组（代码生成 / 评审与门禁 / 提交与 PR），显示**状态、耗时、token、
   证据数**与执行次数（`第 2 次执行`）；
 - 状态四通道编码：颜色 + 形状（实心 / 空心 / 方块 / 菱形 / 虚线）+ 文案，不靠
   颜色单独区分（第 12.10 章）；
 - 任务详情每 **2 秒轮询**；`rev` 没变就不重渲染，避免闪烁；
-- 深链：`?task=<uuid>&node=N2&tab=output`、`?task=<uuid>&view=delivery`。
+- 深链：`?task=<uuid>&node=N2&tab=output`（打开即下钻）、`?task=<uuid>&view=delivery`；
+- 窄屏（<1100px）自动放弃拖拽，改成上下堆叠。
 
 ### 节点详情四 Tab
 
@@ -807,13 +927,14 @@ G7「结果交付与效能沉淀」是第 12 个节点（第 9.7 章精简版）
 
 ### 一次完整点击（5 分钟）
 
-1. 打开 `http://127.0.0.1:8080/ui/`，左栏输入需求 → 创建任务；
+1. 打开 `http://127.0.0.1:8080/ui/`，右栏「对话」切到**新建任务**，输入一句需求回车；
 2. 任务头点「运行代码链路」→ N1/N2/N6 变绿，节点卡出现耗时、token、证据数；
-3. 点 N1 → 输入 Tab 看 P0–P3 与裁剪记录；点 N6 → 输出 Tab 看 diff；
+3. 点 N1 → 中栏下钻，输入 Tab 看 P0–P3 与裁剪记录；点 N6 → 输出 Tab 看 diff；
 4. 点「评审与门禁」→ R1/R2/R6/G2 出结论；点 G2 → 概览看五项检查；
 5. 点「提交与 PR」→ G1/G3/G4/G6/G7 完成，任务变「已交付」；
 6. 切「交付报告」→ 三个效能数 + 交付报告 + PR.md；
-7. 点 N6 → 「应用补丁」把补丁落到 `data/demo-repo`；「复制 TraceID」演示反查。
+7. 点 N6 → 「应用补丁」把补丁落到 `data/demo-repo`；「复制 TraceID」演示反查；
+8. 想调栏宽就拖分隔条（双击复位）；点节点随时从画布下钻，左上「返回画布」回来。
 
 还原演示仓库（只动 `data/demo-repo`，不碰真实仓库）：
 
@@ -849,6 +970,182 @@ git -C data/demo-repo apply -R ../artifacts/<task_id>/patch.diff
 
 `GET /v1/tasks/{id}/review|commit|delivery` 都是只读产物，界面轮询不会触发副作用；
 写操作只有「运行 / 重试 / 跳过 / 应用补丁 / 评审 / 提交」六个明确按钮。
+
+## 指标与归因（第十步）
+
+目标：`/metrics` 能看到四个数；造一个异常，能点开看到四层结论；5 个 Golden
+用例能跑回归。指标全部从事件派生（第 11.6.1 章），不二次埋点、不手填数值。
+
+### 四个数
+
+| 指标 | 口径 | 单位 | 方向 |
+|---|---|---|---|
+| `task.success_rate` | 已评估任务中 `DELIVERED` / `SUCCEEDED` 的占比 | ratio | 越高越好 |
+| `capability.codegen.first_pass_rate` | 完成过 R6 的任务中，首次（attempt=1）verdict=approve 的占比 | ratio | 越高越好 |
+| `latency.avg_task_ms` | 已结束任务从创建到最后一条事件的墙钟耗时均值 | ms | 越低越好 |
+| `efficiency.avg_rounds` | 已执行任务的最大节点 attempt 均值（1 表示无重试） | count | 越低越好 |
+
+口径细节：
+
+- **已评估** = 任务已结束，或评审/门禁已明确阻断（G2 `block`）。还在跑的任务
+  不算失败，不进入成功率分母；否则每次轮询都会把"正在生成"误判成失败。
+- 首轮通过率的分母只算**跑过 R6** 的任务；没评审的任务不拉低这个数。
+- 平均耗时只算已结束任务；平均轮次只算至少有一条 `NodeStarted` 的任务。
+- 没有样本的指标不出现 `value`，状态是 `no_sample`；没有基线是 `no_baseline`。
+  两种情况都不猜，界面显示"样本不足 / 无基线"。
+
+### 窗口与 `metric_records`
+
+```bash
+# 看当前 7 天（/metrics 是第 16.2 章完成标志里的路径，/v1/metrics 是正式路径）
+curl 'http://127.0.0.1:8080/metrics?window=7d&project_id=<project_id>'
+
+# 把窗口写进 metric_records：同一窗口重复写是 upsert，不产生重复行
+curl -X POST http://127.0.0.1:8080/v1/metrics/windows \
+  -H 'Content-Type: application/json' \
+  -d '{"project_id":"<project_id>","window":"7d"}'
+
+# 按窗口查询
+curl 'http://127.0.0.1:8080/v1/metrics/records?project_id=<project_id>&window=7d'
+
+# 也支持显式补录历史窗口
+curl -X POST http://127.0.0.1:8080/v1/metrics/windows \
+  -H 'Content-Type: application/json' \
+  -d '{"project_id":"<project_id>","start":"2026-11-20T00:00:00Z","end":"2026-11-27T00:00:00Z"}'
+```
+
+基线来源写在响应的 `baseline_source` 里：
+
+| 来源 | 含义 |
+|---|---|
+| `events:prev` | 上一窗口的事件现算（优先，最实时） |
+| `records:window` | 上一窗口没有事件，用 `metric_records` 里同一窗口的记录 |
+| `records:last` | 连上一窗口记录也没有，用最近一条记录，并在响应里给出它的窗口 |
+| `none` | 没有任何基线，四个数照常算，异常状态是 `no_baseline` |
+
+窗口按 `tasks.created_at` 切分：创建在窗口内的任务才计入，跨窗口的长任务不会
+被重复计数；上一窗口默认是紧邻的等长窗口。
+
+### 10% 异常规则
+
+只有一条规则（第 16.2 章）：higher_better 比上一窗口低 10%，或 lower_better
+比上一窗口高 10%，就是异常。边界值正好 10% 也算异常（浮点误差用 `1e-9` 兜住）。
+四个数各自独立判断，页面把异常数标在卡片右上角。
+
+### 四层归因
+
+`GET /v1/metrics/attribution?metric_id=task.success_rate&window=7d` 返回四层，
+对应第 11.7 章的简化拼装：
+
+| 层 | 回答 | 做法 |
+|---|---|---|
+| **L1 业务指标层** | 哪里异常、多大范围 | 按任务级别（L1/L2/L3）切片，找偏离整体最大的切片；偏差不足 10% 就按全窗口归因，不硬编 |
+| **L2 模块链路层** | 哪条链路/模块 | 统计切片内任务的**首个失败节点**（不是失败次数最多的节点） |
+| **L3 节点执行层** | 什么错误类型 | 错误类 / 门禁检查 / 评审规则 → A–H 错误族（第 11.7.4 章） |
+| **L4 根因要素层** | 底层诱因 | 按错误族给 K1–K9 根因候选 + 优化动作 + 反事实验证方法 |
+
+每一步只消费上一层缩小后的范围；L4 的每个候选都带 `action`，没有动作的归因
+不返回。Command：
+
+```bash
+gdc metrics attribute task.success_rate --window 7d
+# 或 make metrics-attribute METRIC=task.success_rate
+
+# 机器可读：四层 + 根因候选
+curl 'http://127.0.0.1:8080/v1/metrics/attribution?metric_id=task.success_rate&window=7d'
+```
+
+### 造一个异常（演示）
+
+```bash
+# 幂等：已有相同 trace_id 的任务会跳过，可重复执行
+python scripts/seed_metrics.py
+```
+
+脚本写入 4 个任务与对应事件（不是直接填指标）：
+
+| 任务 | 时间 | 结果 | 作用 |
+|---|---|---|---|
+| `history-1` / `history-2` | 9–10 天前 | 已交付 | 上周基线：成功率 100%、首轮通过率 100% |
+| `current-ok` | 3 小时前 | 已交付 | 本周成功样本 |
+| `current-fail` | 80 分钟前 | N2 失败 `ModelSchemaError` | 本周异常样本 |
+
+同时把上一周窗口写进 `metric_records`。之后打开页面的「指标与归因」或在终端：
+
+```bash
+gdc metrics show --window 7d       # 四个数、基线、异常标记
+gdc metrics attribute task.success_rate   # 四层结论
+```
+
+在干净的库里，异常会收敛到：**成功率 50% vs 基线 100% → L2 切片 0% →
+首个失败节点 N2 → 错误族 C（生成类）→ 根因候选 K3（提示词缺陷）**。
+仓库里已有历史任务时，切片结论会按实际数据变化，但四层结构不变。
+
+### Golden Set 回归
+
+`examples/golden/golden_set.json` 放 5 个**确定性**用例，全部只跑 R1/R2/R6/G2
+的纯函数，不连库、不调模型：
+
+| 用例 | 期望 |
+|---|---|
+| `gs-01` 干净的冷却修复 | approve / severe 0 / warning 0 / 门禁 pass |
+| `gs-02` 魔数硬编码 | approve / warning 1 / 门禁 warn |
+| `gs-03` 空实现 | reject / severe 1 / 门禁 block |
+| `gs-04` 命名不规范 | approve / warning 1 / 门禁 warn |
+| `gs-05` 新增资产缺 `.meta` | 评审 approve，门禁 block（评审与门禁正交） |
+
+```bash
+gdc golden run            # 5/5 通过时退出码 0，任一失败退出码 1
+make golden
+curl -X POST http://127.0.0.1:8080/v1/golden/run
+```
+
+### 界面
+
+顶栏「指标与归因」进入独立页面（工作台三栏保留在原位，切回来不丢状态）：
+
+- 四张指标卡：当前值、上周值、变化、样本数；异常卡可点击；
+- 异常列表：只列超过 10% 的指标，点一张卡下钻；
+- 四层归因：L1–L4 卡片 + 置信度 + 证据 + 根因候选与优化动作；
+- Golden Set：`跑回归` 按钮，逐用例显示期望/实际与失败原因；
+- `metric_records`：最近 8 条窗口记录，点「记录本周指标」写入一条；
+- 深链：`/ui/?panel=metrics&metric=task.success_rate` 直接打开四层结论。
+
+### 接口（本步）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/metrics` | 四个核心指标（第 16.2 章完成标志路径） |
+| GET | `/v1/metrics` | 同上，正式路径；`project_id` / `window=7d|24h` |
+| POST | `/v1/metrics/windows` | 把窗口写进 `metric_records`（upsert） |
+| GET | `/v1/metrics/records` | 按窗口查询指标记录 |
+| GET | `/v1/metrics/attribution` | 四层归因（`metric_id` + `window`） |
+| GET | `/v1/golden` | Golden Set 清单 |
+| POST | `/v1/golden/run` | 跑一次 Golden 回归 |
+
+### CLI
+
+| 命令 | 说明 |
+|---|---|
+| `gdc metrics show [--window 7d]` | 四个数 + 上周基线 + 异常标记 |
+| `gdc metrics record [--window 7d]` | 写 `metric_records`（默认 demo 项目） |
+| `gdc metrics attribute <metric_id>` | 四层归因；非异常退出码 1 |
+| `gdc golden run [--set PATH]` | Golden 回归；有失败退出码 1 |
+| `make seed-metrics` | 第十步演示数据（幂等） |
+| `make metrics` / `make metrics-record` / `make metrics-attribute` / `make golden` | 对应 CLI |
+
+### 实现
+
+| 文件 | 内容 |
+|---|---|
+| `packages/core/metrics.py` | 指标契约、单任务口径、窗口聚合、10% 异常规则、快照 |
+| `packages/core/metric_store.py` | 事件读取、`metric_records` upsert、按窗口查询、基线回退 |
+| `packages/core/attribution.py` | 四层归因、A–H 错误族、K1–K9 根因候选与动作 |
+| `packages/core/golden.py` | Golden Set 加载、逐用例回归、失败对比 |
+| `apps/api/routers/metrics.py` / `golden.py` | 指标、窗口记录、归因、回归接口 |
+| `apps/web/index.html` / `app.js` / `style.css` | 指标页：四卡、异常下钻、四层、回归、记录 |
+| `scripts/seed_metrics.py` | 上周基线 + 本周成功/失败任务（可重复执行） |
+| `examples/golden/` | `golden_set.json` + 5 个静态 patch |
 
 ## 抽象与开关
 
@@ -889,6 +1186,13 @@ git -C data/demo-repo apply -R ../artifacts/<task_id>/patch.diff
 | POST | `/v1/tasks/{id}/commit` | 跑 G1/G3/G4/G6/G7，返回分支、提交、PR、交付报告与任务状态 |
 | GET | `/v1/tasks/{id}/commit` | 读最近一次 `commit.json` / `pr.json` |
 | GET | `/v1/tasks/{id}/pr` | 返回 `PR.md` 原文（Markdown 文本） |
+| GET | `/metrics` | 四个核心指标（第 16.2 章完成标志路径） |
+| GET | `/v1/metrics` | 四个核心指标 + 上周基线 + 异常标记 |
+| POST | `/v1/metrics/windows` | 把窗口写进 `metric_records`（upsert） |
+| GET | `/v1/metrics/records` | 按窗口查询指标记录 |
+| GET | `/v1/metrics/attribution` | 四层归因（切片 / 首个失败节点 / 错误类型 / 根因） |
+| GET | `/v1/golden` | Golden Set 清单 |
+| POST | `/v1/golden/run` | 跑一次 Golden 回归 |
 
 CLI：
 
@@ -904,6 +1208,12 @@ CLI：
 | `make review-check PATCH=<path>` | 同上（需要 make） |
 | `make commit ID=<task_id>` | 同上（需要 make） |
 | `make index` | 同上（需要 make） |
+| `make seed-metrics` | 第十步演示数据（上周基线 + 本周异常） |
+| `gdc metrics show [--window 7d]` | 四个数 + 上周基线 + 异常标记 |
+| `gdc metrics record [--window 7d]` | 写 `metric_records`（默认 demo 项目） |
+| `gdc metrics attribute <metric_id>` | 四层归因；非异常退出码 1 |
+| `gdc golden run [--set PATH]` | Golden 回归；有失败退出码 1 |
+| `make metrics` / `make metrics-record` / `make metrics-attribute` / `make golden` | 同上 |
 | `make model-stub` | 起本地 OpenAI 兼容网关，离线联调真实 HTTP 路径 |
 
 `/docs` 是自动生成的 OpenAPI 页面，契约与实现同源。
@@ -929,10 +1239,12 @@ alembic downgrade -1     # 回退一步（每个迁移都支持 downgrade）
 alembic current          # 当前版本
 ```
 
-当前两个迁移：`projects / tasks / task_events`，以及第六步的
-`code_files / code_symbols`。第七、八、九步没有新增表：评审报告、门禁结论、分支、提交、
-PR 与交付报告都是节点产物（`review.json` / `gate.json` / `branch.json` /
-`commit.json` / `PR.md` / `delivery_report.json`）+ 事件，符合事件溯源口径。
+当前三个迁移：`projects / tasks / task_events`、第六步的
+`code_files / code_symbols`，以及第十步的 `metric_records`。第七、八、九步没有
+新增表：评审报告、门禁结论、分支、提交、PR 与交付报告都是节点产物
+（`review.json` / `gate.json` / `branch.json` / `commit.json` / `PR.md` /
+`delivery_report.json`）+ 事件，符合事件溯源口径。`metric_records` 是指标窗口
+投影（按窗口 upsert），不是第二事实源。
 
 ## 测试
 
@@ -950,9 +1262,13 @@ G6 九段式 PR、`POST/GET /v1/tasks/{id}/commit` 契约与幂等。
 第九步另有工作台接口测试：任务列表与 TraceID 搜索、12 节点卡、节点详情四块、
 重试 attempt 编号与下游重跑、跳过必填理由并停在 N1、应用补丁与重复应用、
 交付页与 G7 重试后仍保持 `DELIVERED`。
+第十步另有指标测试：四个数口径与样本分母、10% 异常边界、窗口解析与基线回退、
+四层归因（切片/首个失败节点/错误族/根因动作）、Golden 5 用例全绿与故意写错期望
+时能被识别、`/metrics` 与 `/v1/metrics` 别名、窗口写入与按窗口查询契约。
 集成测试覆盖：索引幂等与重建、N1 真实检索装配（used / dropped 落事件）、
 检索不可用时的回退、评审链路 R1/R2/R6/G2 落事件与幂等、提交链路在真实
-StateStore 上转 `DELIVERED` 且重复执行不写事件。
+StateStore 上转 `DELIVERED` 且重复执行不写事件；第十步另覆盖
+`metric_records` 的唯一窗口与 upsert、上一窗口事件基线、记录窗口回退。
 
 集成测试默认不跑（`addopts` 里排除了 `integration` 标记）；
 可用 `GDC_TEST_PG_DSN` 指向别的测试库，测试会先 drop 再 create。

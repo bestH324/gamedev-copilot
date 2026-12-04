@@ -1,0 +1,13 @@
+diff --git a/Assets/Scripts/Battle/Skill.cs b/Assets/Scripts/Battle/Skill.cs
+--- a/Assets/Scripts/Battle/Skill.cs
++++ b/Assets/Scripts/Battle/Skill.cs
+@@ -10,7 +10,8 @@
+ 
+         public void UpdateCooldown(float deltaTime)
+         {
+-            CoolDown -= Mathf.RoundToInt(deltaTime);
++            var next = CoolDown - Mathf.RoundToInt(deltaTime);
++            CoolDown = Mathf.Max(0, next) - 3;
+         }
+     }
+ }

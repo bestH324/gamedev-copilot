@@ -70,7 +70,8 @@ def test_ui_page_and_projects(env: tuple[TestClient, FakeStateStore, Any, Any]) 
     client = env[0]
     page = client.get("/ui/")
     assert page.status_code == 200
-    assert "节点时间线" in page.text
+    assert "节点画布" in page.text
+    assert 'id="center-stage"' in page.text
 
     root = client.get("/")
     assert root.status_code == 200

@@ -16,6 +16,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -28,7 +29,7 @@ from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from core.db import Base
-from shared.enums import ProjectEngine, TaskLevel, TaskState
+from shared.enums import MetricId, ProjectEngine, TaskLevel, TaskState
 
 
 def _check_in(column: str, values: tuple[str, ...]) -> str:
@@ -40,6 +41,9 @@ def _check_in(column: str, values: tuple[str, ...]) -> str:
 _PROJECT_ENGINES = tuple(engine.value for engine in ProjectEngine)
 _TASK_LEVELS = tuple(level.value for level in TaskLevel)
 _TASK_STATES = tuple(state.value for state in TaskState)
+# 第十步：指标记录（第 16.2 章）。source 区分"从事件算"与"种子基线"。
+_METRIC_IDS = tuple(metric.value for metric in MetricId)
+_METRIC_SOURCES = ("events", "seed")
 
 
 class Project(Base):
@@ -212,3 +216,60 @@ class CodeSymbol(Base):
     modifiers: Mapped[list[str] | None] = mapped_column(ARRAY(Text), nullable=True)
     start_line: Mapped[int | None] = mapped_column(Integer, nullable=True)
     end_line: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class MetricRecord(Base):
+    """指标窗口记录（第 16.2 章第十步 / 第 11.6 章 `MetricRecord`）。
+
+    一个窗口 × 一个指标一行；`(project_id, metric_id, window_start, window_end)`
+    唯一，重复记录是 upsert 而不是追加。指标一律从事件派生，`source` 只说明
+    这一行是"从事件现算"还是"种子基线"，不允许手填数值。
+    """
+
+    __tablename__ = "metric_records"
+    __table_args__ = (
+        CheckConstraint(_check_in("metric_id", _METRIC_IDS), name="metric_id"),
+        CheckConstraint(_check_in("source", _METRIC_SOURCES), name="source"),
+        UniqueConstraint(
+            "project_id",
+            "metric_id",
+            "window_start",
+            "window_end",
+            name="uq_metric_records_window",
+        ),
+        Index(
+            "idx_metric_records_project_window",
+            "project_id",
+            text("window_end DESC"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    project_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    metric_id: Mapped[str] = mapped_column(Text, nullable=False)
+    window_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    window_end: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    value: Mapped[float] = mapped_column(Float, nullable=False)
+    unit: Mapped[str] = mapped_column(Text, nullable=False)
+    sample_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    source: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'events'")
+    )
+    dimensions: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    computed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )

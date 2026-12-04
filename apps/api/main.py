@@ -12,7 +12,18 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from api.errors import install_error_handlers
-from api.routers import commits, health, projects, retrieve, reviews, tasks, workbench
+from api.routers import (
+    commits,
+    files,
+    golden,
+    health,
+    metrics,
+    projects,
+    retrieve,
+    reviews,
+    tasks,
+    workbench,
+)
 from core.db import dispose_engine
 from shared import __version__
 from shared.logging import setup_logging
@@ -55,6 +66,9 @@ def create_app() -> FastAPI:
     app.include_router(reviews.router)
     app.include_router(commits.router)
     app.include_router(workbench.router)
+    app.include_router(files.router)
+    app.include_router(metrics.router)
+    app.include_router(golden.router)
     install_error_handlers(app)
 
     if WEB_DIR.is_dir():

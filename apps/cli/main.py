@@ -14,7 +14,9 @@ import json
 import os
 import sys
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
@@ -24,6 +26,7 @@ from chain.commit import CommitRun, run_commit_chain
 from chain.executor import NodeExecutionError
 from chain.review import ReviewRun, review_patch_offline, run_review_chain
 from core.artifacts import LocalArtifactStore
+from core.attribution import AttributionReport, attribute
 from core.commit import CommitOptions, workspace_from_settings
 from core.db import dispose_engine, get_session_factory
 from core.demo_project import ensure_demo_repo
@@ -31,17 +34,28 @@ from core.errors import (
     CommitBlockedError,
     CommitHookError,
     CommitInputError,
+    GoldenSetError,
     ReviewInputError,
     TaskNotFound,
 )
 from core.gate import GateResult
+from core.golden import GoldenRun, load_golden_set, run_golden_set
 from core.indexer import DbCodeIndexer
+from core.metric_store import MetricStore
+from core.metrics import (
+    MetricsSnapshot,
+    build_metric_values,
+    build_snapshot,
+    format_value,
+    parse_window,
+)
 from core.model_client import ModelNotConfigured, create_model_client
 from core.models import Project
 from core.retrieval import Retriever
 from core.review import ReviewReport
 from core.statestore import StateStore
-from shared.enums import CommitType, GateVerdict
+from shared.console import configure_stdio
+from shared.enums import CommitType, GateVerdict, MetricId, MetricStatus
 from shared.logging import setup_logging
 from shared.settings import Settings, get_settings
 
@@ -128,23 +142,49 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="覆盖分支 version 段（默认取 GDC_COMMIT_DEFAULT_VERSION）",
     )
+
+    metrics = subparsers.add_parser("metrics", help="指标与归因（第十步）")
+    metrics_subparsers = metrics.add_subparsers(dest="metrics_command", required=True)
+    metrics_show = metrics_subparsers.add_parser("show", help="看四个核心指标与上周基线")
+    _add_window_args(metrics_show)
+    metrics_record = metrics_subparsers.add_parser(
+        "record", help="把窗口指标写入 metric_records"
+    )
+    _add_window_args(metrics_record)
+    metrics_attr = metrics_subparsers.add_parser(
+        "attribute", help="对异常指标做四层归因"
+    )
+    metrics_attr.add_argument(
+        "metric_id",
+        choices=[item.value for item in MetricId],
+        help="指标 ID（例如 task.success_rate）",
+    )
+    _add_window_args(metrics_attr)
+
+    golden = subparsers.add_parser("golden", help="Golden Set 回归")
+    golden_subparsers = golden.add_subparsers(dest="golden_command", required=True)
+    golden_run = golden_subparsers.add_parser("run", help="跑 5 个 Golden 用例")
+    golden_run.add_argument(
+        "--set",
+        type=Path,
+        default=None,
+        help="Golden Set 清单路径（默认 examples/golden/golden_set.json）",
+    )
     return parser
 
 
-def _configure_stdio() -> None:
-    """Windows 管道/重定向默认用 GBK，会把 ✓ 打崩；统一按 UTF-8 输出。"""
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is None:
-            continue
-        try:
-            reconfigure(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
-            continue
+def _add_window_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--window", default="7d", help="窗口：7d / 24h（默认 7d）")
+    parser.add_argument(
+        "--project-id",
+        type=_uuid_arg,
+        default=None,
+        help="项目 UUID（默认全部项目；record 用 key=demo 的项目）",
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    _configure_stdio()
+    configure_stdio()
 
     # Windows 默认 ProactorEventLoop 不支持 psycopg 异步，入口处统一换掉
     if sys.platform == "win32":
@@ -170,6 +210,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "commit" and args.commit_command == "run":
         return asyncio.run(_run_commit(args, settings))
+
+    if args.command == "metrics" and args.metrics_command == "show":
+        return asyncio.run(_run_metrics_show(args))
+
+    if args.command == "metrics" and args.metrics_command == "record":
+        return asyncio.run(_run_metrics_record(args))
+
+    if args.command == "metrics" and args.metrics_command == "attribute":
+        return asyncio.run(_run_metrics_attribute(args))
+
+    if args.command == "golden" and args.golden_command == "run":
+        return _run_golden(args)
 
     parser.error("未知命令")  # pragma: no cover - argparse 已拦住
     return 2
@@ -446,6 +498,151 @@ async def _demo_project_id() -> UUID:
     if project_id is None:
         raise RuntimeError("找不到 key=demo 的项目，请先执行 python scripts/seed.py")
     return project_id
+
+
+def _window_or_error(raw: str) -> tuple[datetime, datetime] | None:
+    try:
+        return parse_window(raw)
+    except ValueError as exc:
+        print(f"窗口不合法：{exc}", file=sys.stderr)
+        return None
+
+
+async def _metrics_snapshot(
+    args: argparse.Namespace,
+) -> tuple[MetricsSnapshot, Any, Any] | None:
+    bounds = _window_or_error(args.window)
+    if bounds is None:
+        return None
+    start, end = bounds
+    store = MetricStore()
+    try:
+        window = await store.compute_window(
+            start, end, project_id=args.project_id
+        )
+        baseline = await store.baseline(start, end, project_id=args.project_id)
+    finally:
+        await dispose_engine()
+    values = build_metric_values(window, baseline)
+    snapshot = build_snapshot(window, baseline, window_label=args.window)
+    return snapshot, window, values
+
+
+async def _run_metrics_show(args: argparse.Namespace) -> int:
+    result = await _metrics_snapshot(args)
+    if result is None:
+        return 2
+    snapshot, window, values = result
+    print(f"窗口    {snapshot.window_label}  {snapshot.window_start} → {snapshot.window_end}")
+    print(f"项目    {snapshot.project_id or '全部'}")
+    success = sum(1 for item in window.traces if item.success)
+    print(f"基线    {snapshot.baseline_source}（样本来自上一窗口或 metric_records）")
+    print(f"任务    {snapshot.task_count} 条（成功 {success} 条）")
+    print()
+    print(f"{'指标':<24}{'当前':>10}{'上周':>10}{'变化':>10}  状态")
+    for item in values:
+        change = "—" if item.change is None else f"{item.change * 100:+.1f}%"
+        print(
+            f"{item.label:<24}"
+            f"{format_value(item.value, item.unit):>10}"
+            f"{format_value(item.baseline, item.unit):>10}"
+            f"{change:>10}  {item.status.value}"
+        )
+    if snapshot.anomalies:
+        print()
+        print("异常    " + "、".join(item.label for item in snapshot.anomalies))
+        print("        用 gdc metrics attribute <metric_id> 看四层归因")
+    return 0
+
+
+async def _run_metrics_record(args: argparse.Namespace) -> int:
+    bounds = _window_or_error(args.window)
+    if bounds is None:
+        return 2
+    start, end = bounds
+    store = MetricStore()
+    try:
+        project_id = args.project_id or await _demo_project_id()
+        records = await store.record_window(start, end, project_id=project_id)
+    finally:
+        await dispose_engine()
+    print(f"项目    {project_id}")
+    print(f"窗口    {start} → {end}")
+    if not records:
+        print("结果    窗口内没有样本，未写入 metric_records")
+        return 0
+    print(f"写入    {len(records)} 行 metric_records")
+    order = {metric: position for position, metric in enumerate(MetricId)}
+    for item in sorted(records, key=lambda row: order[row.metric_id]):
+        print(
+            f"  {item.metric_id.value:<40}"
+            f"{format_value(item.value, item.unit):>10}  样本 {item.sample_size}"
+        )
+    return 0
+
+
+async def _run_metrics_attribute(args: argparse.Namespace) -> int:
+    result = await _metrics_snapshot(args)
+    if result is None:
+        return 2
+    snapshot, window, values = result
+    metric_id = MetricId(args.metric_id)
+    metric = next(item for item in values if item.metric_id is metric_id)
+    report = attribute(metric, window)
+    _print_attribution(report)
+    return 0 if report.status is MetricStatus.ANOMALY else 1
+
+
+def _print_attribution(report: AttributionReport) -> None:
+    print(f"指标    {report.metric_label}（{report.metric_id.value}）")
+    print(f"异常    {report.anomaly_id}  状态 {report.status.value}")
+    print(f"窗口    {report.window_start} → {report.window_end}")
+    print(f"结论    {report.conclusion}")
+    print()
+    for layer in report.layers:
+        print(f"[{layer.layer}] {layer.name}（置信度 {layer.confidence:.2f}）")
+        print(f"  问题  {layer.question}")
+        print(f"  结论  {layer.conclusion}")
+        for evidence in layer.evidence[:3]:
+            print(f"  证据  {evidence}")
+        print()
+    if report.root_causes:
+        print("根因候选")
+        for candidate in report.root_causes:
+            print(
+                f"  {candidate.code.value} {candidate.title}"
+                f"（{candidate.confidence:.2f}）：{candidate.rationale}"
+            )
+            print(
+                f"      动作 {candidate.action.type} → {candidate.action.target}；"
+                f"验证：{candidate.action.verify}"
+            )
+    else:
+        print("根因候选  无（未触发异常阈值）")
+
+
+def _run_golden(args: argparse.Namespace) -> int:
+    try:
+        golden_set = load_golden_set(args.set) if args.set else load_golden_set()
+        run: GoldenRun = run_golden_set(golden_set, set_path=args.set)
+    except GoldenSetError as exc:
+        print(f"Golden Set 错误：{exc}", file=sys.stderr)
+        return 2
+    print(f"版本    {run.version}")
+    print(f"用例    {run.total} 个，用时 {run.duration_ms}ms")
+    for result in run.results:
+        mark = "✓" if result.passed else "✗"
+        print(f"{mark} {result.case_id} {result.title}  {result.duration_ms}ms")
+        if result.actual is not None:
+            print(
+                f"    verdict={result.actual.verdict.value}"
+                f" severe={result.actual.severe} warning={result.actual.warning}"
+                f" gate={result.actual.gate.value}"
+            )
+        for failure in result.failures:
+            print(f"    {failure}")
+    print(f"结果    {run.passed}/{run.total} 通过")
+    return 0 if run.all_passed else 1
 
 
 async def _run_task(task_id: UUID, settings: Settings) -> int:

@@ -62,14 +62,29 @@ const state = {
   listTimer: null,
   toastTimer: null,
   skipNode: null,
+  metricsWindow: '7d',
+  metrics: null,
+  attribution: null,
+  goldenSet: null,
+  goldenRun: null,
+  // 左栏工作区
+  files: [],
+  filesRoot: 'demo-repo',
+  indexAvailable: true,
+  activeFile: null,
+  // 三栏宽度（px，localStorage 记住）
+  leftW: 300,
+  rightW: 340,
+  // 中栏下钻
+  drilled: false,
+  // 右栏对话：ask 问答 / create 新建任务（纯本地规则应答，不接模型）
+  chat: [],
+  chatMode: 'ask',
 };
 
 const dom = {
   conn: document.getElementById('conn-state'),
   projectLabel: document.getElementById('project-label'),
-  newTaskForm: document.getElementById('new-task'),
-  requirement: document.getElementById('requirement'),
-  title: document.getElementById('title'),
   search: document.getElementById('search'),
   filters: document.getElementById('filters'),
   taskList: document.getElementById('task-list'),
@@ -100,10 +115,53 @@ const dom = {
   detailMetrics: document.getElementById('detail-metrics'),
   detailBody: document.getElementById('detail-body'),
   detailActions: document.getElementById('detail-actions'),
+  layout: document.getElementById('layout'),
+  paneLeft: document.getElementById('pane-left'),
+  paneCenter: document.getElementById('pane-center'),
+  paneRight: document.getElementById('pane-right'),
+  splitterLeft: document.getElementById('splitter-left'),
+  splitterRight: document.getElementById('splitter-right'),
+  centerStage: document.getElementById('center-stage'),
+  stageNode: document.getElementById('stage-node'),
+  nodeBack: document.getElementById('node-back'),
+  nodeCrumb: document.getElementById('node-crumb'),
+  workspaceRoot: document.getElementById('workspace-root'),
+  taskCount: document.getElementById('task-count'),
+  fileCount: document.getElementById('file-count'),
+  fileIndexNote: document.getElementById('file-index-note'),
+  fileTree: document.getElementById('file-tree'),
+  filePreview: document.getElementById('file-preview'),
+  filePreviewPath: document.getElementById('file-preview-path'),
+  filePreviewNote: document.getElementById('file-preview-note'),
+  chatLog: document.getElementById('chat-log'),
+  chatQuick: document.getElementById('chat-quick'),
+  chatForm: document.getElementById('chat-form'),
+  chatText: document.getElementById('chat-text'),
+  chatModes: document.querySelectorAll('[data-mode]'),
   reasonDialog: document.getElementById('reason-dialog'),
   reasonNode: document.getElementById('reason-node'),
   reasonText: document.getElementById('reason-text'),
   toast: document.getElementById('toast'),
+  openMetrics: document.getElementById('open-metrics'),
+  metricsView: document.getElementById('metrics-view'),
+  metricsMeta: document.getElementById('metrics-meta'),
+  metricsWindow: document.getElementById('metrics-window'),
+  metricsRefresh: document.getElementById('metrics-refresh'),
+  metricsRecord: document.getElementById('metrics-record'),
+  metricsClose: document.getElementById('metrics-close'),
+  metricsCards: document.getElementById('metrics-cards'),
+  metricsAnomalies: document.getElementById('metrics-anomalies'),
+  metricsAnomalyNote: document.getElementById('metrics-anomaly-note'),
+  metricsAttribution: document.getElementById('metrics-attribution'),
+  metricsAttributionId: document.getElementById('metrics-attribution-id'),
+  metricsAttributionConclusion: document.getElementById('metrics-attribution-conclusion'),
+  metricsLayers: document.getElementById('metrics-layers'),
+  metricsRootCauses: document.getElementById('metrics-root-causes'),
+  metricsGoldenMeta: document.getElementById('metrics-golden-meta'),
+  goldenRun: document.getElementById('golden-run'),
+  goldenResults: document.getElementById('golden-results'),
+  metricsRecordsMeta: document.getElementById('metrics-records-meta'),
+  metricsRecordsBody: document.getElementById('metrics-records-body'),
 };
 
 /* ---------- 基础工具 ---------- */
@@ -265,6 +323,7 @@ async function loadTasks() {
 function renderTaskList() {
   clear(dom.taskList);
   dom.taskListEmpty.classList.toggle('hidden', state.tasks.length > 0);
+  dom.taskCount.textContent = String(state.tasks.length);
   for (const task of state.tasks) {
     const li = el('li');
     const button = el('button', 'task-item');
@@ -290,40 +349,35 @@ function renderTaskList() {
   }
 }
 
-async function createTask(event) {
-  event.preventDefault();
-  const requirement = dom.requirement.value.trim();
-  if (!requirement) {
-    toast('请先填写需求', true);
-    dom.requirement.focus();
+/** 从对话创建任务：需求原文即 requirement，标题取首行。 */
+async function createTaskFromChat(requirement) {
+  const text = requirement.trim();
+  if (!text) {
+    pushChat('bot', '把需求写完整一点，例如「修复技能冷却负值导致的空引用」。');
     return;
   }
   if (!state.projectId) {
-    toast('还没有 demo 项目：先执行 python scripts/seed.py', true);
+    pushChat('bot', '还没有 demo 项目：先在终端跑 python scripts/seed.py');
     return;
   }
-  const rawTitle = dom.title.value.trim();
-  const title = rawTitle || requirement.split('\n')[0].slice(0, 80);
-  const submit = dom.newTaskForm.querySelector('button[type="submit"]');
-  submit.disabled = true;
+  const title = text.split('\n')[0].slice(0, 80);
   try {
     const task = await api('/v1/tasks', {
       method: 'POST',
-      body: JSON.stringify({
-        project_id: state.projectId,
-        title,
-        requirement,
-      }),
+      headers: { 'Idempotency-Key': `chat-${Date.now()}-${text.length}` },
+      body: JSON.stringify({ project_id: state.projectId, title, requirement: text }),
     });
-    dom.requirement.value = '';
-    dom.title.value = '';
+    pushChat('system', `已创建 ${task.task_no || task.id}`);
+    pushChat(
+      'bot',
+      `任务已建好：${task.title}\n级别 ${task.level} · TraceID ${task.trace_id}\n` +
+        '下一步点「运行代码链路」，跑 N1 → N2 → N6。',
+    );
     await loadTasks();
-    toast('任务已创建，点「运行代码链路」开始');
     await selectTask(task.id);
+    setChatMode('ask'); // 建完就切回问答，避免把下一个问题当成需求
   } catch (error) {
-    toast(error.message, true);
-  } finally {
-    submit.disabled = false;
+    pushChat('bot', `创建失败：${error.message}`);
   }
 }
 
@@ -354,6 +408,7 @@ async function selectTask(taskId) {
   state.delivery = null;
   state.centerTab = 'timeline';
   state.detailTab = 'overview';
+  setDrilled(false);
   renderTaskList();
   dom.taskPlaceholder.hidden = true;
   dom.taskView.hidden = false;
@@ -474,7 +529,12 @@ function renderTimeline() {
     const head = el('div', 'chain-head');
     head.append(el('h3', null, phase), mono(PHASE_LABEL[phase] || ''));
     const row = el('div', 'node-row');
-    for (const card of cards) row.append(renderNodeCard(card));
+    cards.forEach((card, index) => {
+      if (index > 0) row.append(el('span', 'node-link'));
+      const step = el('div', 'node-step');
+      step.append(renderNodeCard(card));
+      row.append(step);
+    });
     section.append(head, row);
     dom.timeline.append(section);
   }
@@ -612,11 +672,45 @@ function renderDeliveryReport(report) {
 /* ---------- 节点详情 ---------- */
 
 async function selectNode(nodeId) {
+  if (state.detailNode !== nodeId) state.detailTab = 'overview';
   state.detailNode = nodeId;
-  state.detailTab = 'overview';
+  setDrilled(true);
   syncUrl();
   renderTimeline();
+  renderCrumb();
   await loadDetail(nodeId, { quiet: false });
+}
+
+/** 退出下钻，回到节点画布（保留滚动位置，返回时不会跳）。 */
+function closeNode() {
+  state.detailNode = null;
+  state.detail = null;
+  state.detailTab = 'overview';
+  syncUrl();
+  setDrilled(false);
+  renderTimeline();
+}
+
+/** 中栏两层切换：画布淡出左移，节点层从右侧滑入（300ms，尊重 reduced-motion）。 */
+function setDrilled(on) {
+  state.drilled = on;
+  dom.centerStage.classList.toggle('is-drilled', on);
+  dom.stageNode.setAttribute('aria-hidden', on ? 'false' : 'true');
+  if (on) dom.stageNode.scrollTop = 0;
+}
+
+function renderCrumb() {
+  clear(dom.nodeCrumb);
+  const card = state.cards.find((item) => item.node === state.detailNode);
+  const parts = [
+    state.task ? state.task.title : '任务',
+    card ? card.phase : '',
+    card ? `${card.node} ${card.title}` : state.detailNode || '',
+  ].filter(Boolean);
+  parts.forEach((part, index) => {
+    if (index > 0) dom.nodeCrumb.append(el('i', null, '/'));
+    dom.nodeCrumb.append(el('span', null, part));
+  });
 }
 
 async function loadDetail(nodeId, { quiet = false } = {}) {
@@ -1064,11 +1158,781 @@ function switchDetailTab(tab) {
   renderDetailBody();
 }
 
+/* ---------- 指标与归因（第十步） ---------- */
+
+const METRIC_STATUS_TEXT = {
+  ok: '正常',
+  anomaly: '异常',
+  no_baseline: '无基线',
+  no_sample: '样本不足',
+};
+
+const METRIC_LABELS = {
+  'task.success_rate': '任务成功率',
+  'capability.codegen.first_pass_rate': '首轮通过率',
+  'latency.avg_task_ms': '平均耗时',
+  'efficiency.avg_rounds': '平均轮次',
+};
+
+function formatMetricValue(value, unit) {
+  if (value === null || value === undefined) return '—';
+  if (unit === 'ratio') return `${(value * 100).toFixed(1)}%`;
+  if (unit === 'ms') {
+    return value >= 1000 ? `${(value / 1000).toFixed(1)}s` : `${Math.round(value)}ms`;
+  }
+  return Number(value).toFixed(2);
+}
+
+function formatMetricChange(change) {
+  if (change === null || change === undefined) return '—';
+  const sign = change >= 0 ? '+' : '';
+  return `${sign}${(change * 100).toFixed(1)}%`;
+}
+
+function metricsParams(extra = {}) {
+  const params = new URLSearchParams();
+  params.set('window', state.metricsWindow);
+  if (state.projectId) params.set('project_id', state.projectId);
+  for (const [key, value] of Object.entries(extra)) {
+    if (value !== undefined && value !== null) params.set(key, value);
+  }
+  return params;
+}
+
+async function openMetrics() {
+  const layout = document.querySelector('.layout');
+  if (layout) layout.hidden = true;
+  dom.metricsView.hidden = false;
+  const params = new URLSearchParams(location.search);
+  params.set('panel', 'metrics');
+  history.replaceState(null, '', `${location.pathname}?${params.toString()}`);
+  dom.metricsWindow.value = state.metricsWindow;
+  await loadMetrics();
+  const metric = new URLSearchParams(location.search).get('metric');
+  if (metric) await showAttribution(metric);
+}
+
+function closeMetrics() {
+  dom.metricsView.hidden = true;
+  const layout = document.querySelector('.layout');
+  if (layout) layout.hidden = false;
+  const params = new URLSearchParams(location.search);
+  params.delete('panel');
+  params.delete('metric');
+  history.replaceState(null, '', `${location.pathname}?${params.toString()}`);
+}
+
+async function loadMetrics({ quiet = false } = {}) {
+  if (!dom.metricsView.hidden) {
+    dom.metricsMeta.textContent = '加载中…';
+  }
+  try {
+    const snapshot = await api(`/v1/metrics?${metricsParams().toString()}`);
+    state.metrics = snapshot;
+    renderMetrics();
+    await loadRecords();
+    await loadGoldenSet();
+  } catch (error) {
+    if (!quiet) toast(error.message, true);
+    dom.metricsMeta.textContent = error.message;
+  }
+}
+
+function renderMetrics() {
+  const snapshot = state.metrics;
+  clear(dom.metricsCards);
+  clear(dom.metricsAnomalies);
+  if (!snapshot) {
+    dom.metricsAnomalies.append(el('p', 'anomaly-empty', '还没有指标数据'));
+    return;
+  }
+
+  dom.metricsMeta.textContent =
+    `窗口 ${snapshot.window_label} · ${formatTime(snapshot.window_start)} → ` +
+    `${formatTime(snapshot.window_end)} · 基线 ${snapshot.baseline_source} · ` +
+    `${snapshot.task_count} 条任务`;
+
+  for (const item of snapshot.values || []) {
+    const anomaly = item.status === 'anomaly';
+    const card = anomaly ? el('button', 'stat is-anomaly is-clickable') : el('div', 'stat');
+    if (anomaly) {
+      card.type = 'button';
+      card.addEventListener('click', () => showAttribution(item.metric_id));
+    }
+    const head = el('div', 'stat-head');
+    const badge = el('span', 'stat-badge', METRIC_STATUS_TEXT[item.status] || item.status);
+    badge.dataset.status = item.status;
+    head.append(el('span', 'stat-label', item.label), badge);
+    const note =
+      item.value === null
+        ? `${item.definition}（样本不足）`
+        : `上周 ${formatMetricValue(item.baseline, item.unit)} · ` +
+          `${formatMetricChange(item.change)} · 样本 ${item.sample_size}`;
+    card.append(
+      head,
+      el('div', 'stat-value', formatMetricValue(item.value, item.unit)),
+      el('div', 'stat-note', note),
+    );
+    dom.metricsCards.append(card);
+  }
+
+  const anomalies = snapshot.anomalies || [];
+  dom.metricsAnomalyNote.textContent = anomalies.length
+    ? `${anomalies.length} 个指标较上周劣化超过 10%`
+    : '四个指标都在基线 ±10% 内';
+  if (!anomalies.length) {
+    dom.metricsAnomalies.append(
+      el('p', 'anomaly-empty', '没有异常。造一个异常：python scripts/seed_metrics.py'),
+    );
+    return;
+  }
+  for (const item of anomalies) {
+    const card = el('button', 'anomaly-card');
+    card.type = 'button';
+    card.addEventListener('click', () => showAttribution(item.metric_id));
+    card.append(
+      el('strong', null, `${item.label} ${formatMetricValue(item.value, item.unit)}`),
+      el('span', null, `上周 ${formatMetricValue(item.baseline, item.unit)}（${formatMetricChange(item.change)}）· 样本 ${item.sample_size}`),
+      el('span', null, '点击看四层归因'),
+    );
+    dom.metricsAnomalies.append(card);
+  }
+}
+
+async function showAttribution(metricId) {
+  try {
+    const params = metricsParams({ metric_id: metricId });
+    const report = await api(`/v1/metrics/attribution?${params.toString()}`);
+    state.attribution = report;
+    renderAttribution();
+    const url = new URLSearchParams(location.search);
+    url.set('metric', metricId);
+    history.replaceState(null, '', `${location.pathname}?${url.toString()}`);
+    dom.metricsAttribution.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function renderAttribution() {
+  const report = state.attribution;
+  dom.metricsAttribution.hidden = !report;
+  if (!report) return;
+
+  dom.metricsAttributionId.textContent = `${report.anomaly_id} · ${METRIC_STATUS_TEXT[report.status] || report.status}`;
+  dom.metricsAttributionConclusion.textContent = report.conclusion;
+  clear(dom.metricsLayers);
+  for (const layer of report.layers || []) {
+    const box = el('div', 'layer');
+    box.dataset.layer = layer.layer;
+    const head = el('div', 'layer-head');
+    head.append(
+      el('span', 'layer-no', layer.layer),
+      el('strong', null, layer.name),
+      el('span', 'layer-question', layer.question),
+      el('span', 'layer-confidence', `置信度 ${Number(layer.confidence).toFixed(2)}`),
+    );
+    box.append(head, el('p', 'layer-conclusion', layer.conclusion));
+    if (layer.evidence && layer.evidence.length) {
+      const evidence = el('div', 'layer-evidence');
+      for (const item of layer.evidence.slice(0, 4)) evidence.append(el('span', null, item));
+      box.append(evidence);
+    }
+    dom.metricsLayers.append(box);
+  }
+
+  clear(dom.metricsRootCauses);
+  for (const candidate of report.root_causes || []) {
+    const box = el('div', 'root-cause');
+    box.append(
+      el('strong', null, `${candidate.code} ${candidate.title}（${Number(candidate.confidence).toFixed(2)}）`),
+      el('p', null, candidate.rationale),
+    );
+    const action = el('p');
+    action.append(
+      el('span', null, '动作 '),
+      el('code', null, `${candidate.action.type} → ${candidate.action.target}`),
+      el('span', null, `：${candidate.action.description}`),
+    );
+    box.append(action, el('p', 'muted', `验证：${candidate.action.verify}`));
+    dom.metricsRootCauses.append(box);
+  }
+}
+
+async function loadRecords() {
+  const params = new URLSearchParams();
+  if (state.projectId) params.set('project_id', state.projectId);
+  params.set('limit', '8');
+  try {
+    const data = await api(`/v1/metrics/records?${params.toString()}`);
+    renderRecords(data.items || [], data.total || 0);
+  } catch (error) {
+    dom.metricsRecordsMeta.textContent = error.message;
+  }
+}
+
+function renderRecords(items, total) {
+  clear(dom.metricsRecordsBody);
+  dom.metricsRecordsMeta.textContent = total ? `共 ${total} 行，显示最近 ${items.length} 条` : '还没有记录';
+  if (!items.length) {
+    dom.metricsRecordsBody.append(
+      el('p', 'anomaly-empty', '点「记录本周指标」把当前窗口写入 metric_records'),
+    );
+    return;
+  }
+  const head = el('div', 'record-row records-head');
+  for (const label of ['指标', '窗口', '值', '样本', '来源']) head.append(el('span', null, label));
+  dom.metricsRecordsBody.append(head);
+  for (const item of items) {
+    const row = el('div', 'record-row');
+    row.append(
+      el('span', null, METRIC_LABELS[item.metric_id] || item.metric_id),
+      el('span', 'mono', formatTime(item.window_end)),
+      el('span', null, formatMetricValue(item.value, item.unit)),
+      el('span', null, String(item.sample_size)),
+      el('span', null, item.source),
+    );
+    dom.metricsRecordsBody.append(row);
+  }
+}
+
+async function recordMetricWindow() {
+  if (!state.projectId) {
+    toast('还没有 demo 项目：先执行 python scripts/seed.py', true);
+    return;
+  }
+  dom.metricsRecord.disabled = true;
+  try {
+    const result = await api('/v1/metrics/windows', {
+      method: 'POST',
+      body: JSON.stringify({ project_id: state.projectId, window: state.metricsWindow }),
+    });
+    toast(`已写入 metric_records：${result.recorded} 行`);
+    await loadMetrics({ quiet: true });
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    dom.metricsRecord.disabled = false;
+  }
+}
+
+async function loadGoldenSet() {
+  if (state.goldenSet) {
+    renderGoldenMeta();
+    return;
+  }
+  try {
+    state.goldenSet = await api('/v1/golden');
+    renderGoldenMeta();
+  } catch (error) {
+    dom.metricsGoldenMeta.textContent = error.message;
+  }
+}
+
+function renderGoldenMeta() {
+  const set = state.goldenSet;
+  if (!set) return;
+  if (state.goldenRun) {
+    const run = state.goldenRun;
+    dom.metricsGoldenMeta.textContent =
+      `${run.version} · ${run.passed}/${run.total} 通过 · ${run.duration_ms}ms`;
+  } else {
+    dom.metricsGoldenMeta.textContent = `${set.version} · ${set.cases.length} 个用例`;
+  }
+}
+
+async function runGolden() {
+  dom.goldenRun.disabled = true;
+  try {
+    const run = await api('/v1/golden/run', { method: 'POST' });
+    state.goldenRun = run;
+    renderGoldenMeta();
+    renderGolden();
+    toast(
+      `Golden Set ${run.passed}/${run.total} 通过`,
+      !run.all_passed,
+    );
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    dom.goldenRun.disabled = false;
+  }
+}
+
+function renderGolden() {
+  const run = state.goldenRun;
+  clear(dom.goldenResults);
+  if (!run) return;
+  for (const result of run.results || []) {
+    const row = el('div', `golden-case ${result.passed ? 'is-pass' : 'is-fail'}`);
+    const actual = result.actual
+      ? `${result.actual.verdict} · severe ${result.actual.severe} / warning ${result.actual.warning} · gate ${result.actual.gate}`
+      : result.error || '未运行';
+    row.append(
+      el('span', 'golden-id', result.case_id),
+      el('span', null, result.title),
+      el('span', 'golden-actual', `${result.passed ? '通过' : '失败'} · ${actual}`),
+    );
+    if (result.failures && result.failures.length) {
+      row.append(el('span', 'golden-failure', result.failures.join('；')));
+    }
+    dom.goldenResults.append(row);
+  }
+}
+
+/* ---------- 事件绑定 ---------- */
+
+/* ---------- 左栏：工作区文件 ---------- */
+
+async function loadFiles({ quiet = false } = {}) {
+  if (!state.projectId) return;
+  try {
+    const data = await api(`/v1/projects/${state.projectId}/files`);
+    state.files = data.items || [];
+    state.filesRoot = data.root || 'demo-repo';
+    state.indexAvailable = data.index_available !== false;
+    dom.workspaceRoot.textContent = state.filesRoot;
+    dom.fileCount.textContent = String(state.files.length);
+    const indexed = state.files.filter((item) => item.indexed).length;
+    dom.fileIndexNote.textContent = state.indexAvailable
+      ? `索引 ${indexed}/${state.files.length} 个文件有符号，绿色点=已索引`
+      : '索引不可用：文件树仍可浏览，符号徽标缺失';
+    renderFileTree();
+  } catch (error) {
+    dom.fileIndexNote.textContent = `文件树加载失败：${error.message}`;
+    if (!quiet) toast(error.message, true);
+  }
+}
+
+function fileTreeModel(files) {
+  const root = { dirs: new Map(), files: [] };
+  for (const file of files) {
+    const parts = file.path.split('/');
+    let node = root;
+    for (const dir of parts.slice(0, -1)) {
+      if (!node.dirs.has(dir)) node.dirs.set(dir, { dirs: new Map(), files: [] });
+      node = node.dirs.get(dir);
+    }
+    node.files.push({ ...file, name: parts[parts.length - 1] });
+  }
+  return root;
+}
+
+function countTreeFiles(node) {
+  let total = node.files.length;
+  for (const child of node.dirs.values()) total += countTreeFiles(child);
+  return total;
+}
+
+function renderFileTree() {
+  clear(dom.fileTree);
+  if (!state.files.length) {
+    dom.fileTree.append(el('p', 'empty', '工作区还没有文件'));
+    return;
+  }
+  dom.fileTree.append(renderTreeLevel(fileTreeModel(state.files), 0));
+}
+
+function renderTreeLevel(node, depth) {
+  const wrap = el('div', 'dir-body');
+  const dirs = [...node.dirs.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  for (const [name, child] of dirs) {
+    const details = el('details', 'dir');
+    details.open = depth < 2;
+    const summary = el('summary');
+    summary.append(
+      el('span', 'dir-mark'),
+      el('span', null, name),
+      el('span', 'file-sym', String(countTreeFiles(child))),
+    );
+    details.append(summary, renderTreeLevel(child, depth + 1));
+    wrap.append(details);
+  }
+  const files = [...node.files].sort((a, b) => a.path.localeCompare(b.path));
+  for (const file of files) wrap.append(renderFileNode(file));
+  return wrap;
+}
+
+function renderFileNode(file) {
+  const button = el('button', 'file-node');
+  button.type = 'button';
+  button.dataset.path = file.path;
+  button.title = file.path;
+  if (file.indexed) button.classList.add('is-indexed');
+  if (state.activeFile === file.path) button.classList.add('is-active');
+  button.append(el('span', 'file-dot'), el('span', 'file-name', file.name));
+  if (file.symbols) button.append(el('span', 'file-sym', `${file.symbols} 符号`));
+  button.addEventListener('click', () => openFile(file.path));
+  return button;
+}
+
+async function openFile(path) {
+  state.activeFile = path;
+  renderFileTree();
+  dom.filePreviewPath.textContent = path;
+  dom.filePreviewNote.textContent = '加载中…';
+  dom.filePreview.textContent = '';
+  try {
+    const data = await api(
+      `/v1/projects/${state.projectId}/files/content?path=${encodeURIComponent(path)}`,
+    );
+    dom.filePreview.textContent = data.text || '（空文件）';
+    const notes = [data.lang || 'text', `${data.size_bytes} B`];
+    if (data.truncated) notes.push('已截断');
+    const file = state.files.find((item) => item.path === path);
+    if (file && file.indexed) notes.push(`已索引 ${file.symbols} 个符号`);
+    dom.filePreviewNote.textContent = notes.join(' · ');
+  } catch (error) {
+    dom.filePreview.textContent = `无法预览：${error.message}`;
+    dom.filePreviewNote.textContent = '';
+  }
+}
+
+/* ---------- 右栏：对话（本地规则应答，不调用模型） ---------- */
+
+const CHAT_GREETING =
+  '我是这个 Demo 的本地助手：只读事件流与节点数据回答，不调用模型。' +
+  '上面切到「新建任务」，输入一句需求就建任务；「问答」里可以问「这个任务卡在哪」' +
+  '「下一步该干什么」「解释一下门禁结果」，或者直接说节点号，例如「N2 做了什么」。';
+
+const CHAT_QUICK = [
+  { label: '新建任务', mode: 'create' },
+  { label: '卡在哪', text: '这个任务卡在哪？' },
+  { label: '下一步', text: '下一步该干什么？' },
+  { label: '门禁', text: '解释一下门禁结果' },
+  { label: 'N2 做了什么', text: 'N2 做了什么？' },
+  { label: '运行代码链路', action: 'run' },
+  { label: '评审与门禁', action: 'review' },
+];
+
+function setChatMode(mode) {
+  state.chatMode = mode === 'create' ? 'create' : 'ask';
+  for (const button of dom.chatModes) {
+    button.classList.toggle('is-active', button.dataset.mode === state.chatMode);
+  }
+  dom.chatText.placeholder =
+    state.chatMode === 'create'
+      ? '输入一句需求，回车即建任务。例：修复技能冷却负值导致的空引用'
+      : '问：这个任务卡在哪 / N2 做了什么 / 下一步该干什么';
+  dom.chatText.focus();
+}
+
+function initChat() {
+  if (!state.chat.length) state.chat.push({ role: 'bot', text: CHAT_GREETING, at: Date.now() });
+  renderChatLog();
+  renderChatQuick();
+  setChatMode('ask');
+
+  for (const button of dom.chatModes) {
+    button.addEventListener('click', () => setChatMode(button.dataset.mode));
+  }
+
+  dom.chatForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const text = dom.chatText.value.trim();
+    if (!text) return;
+    dom.chatText.value = '';
+    sendChat(text);
+  });
+
+  dom.chatText.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      dom.chatForm.requestSubmit();
+    }
+  });
+}
+
+function renderChatQuick() {
+  clear(dom.chatQuick);
+  for (const item of CHAT_QUICK) {
+    const chip = el('button', 'chip', item.label);
+    chip.type = 'button';
+    chip.addEventListener('click', () => {
+      if (item.mode) setChatMode(item.mode);
+      else if (item.action) runChatAction(item.action);
+      else sendChat(item.text);
+    });
+    dom.chatQuick.append(chip);
+  }
+}
+
+function renderChatLog() {
+  clear(dom.chatLog);
+  for (const message of state.chat) {
+    const bubble = el('div', `msg is-${message.role}`);
+    bubble.append(document.createTextNode(message.text));
+    if (message.role !== 'system') bubble.append(el('span', 'msg-time', formatClock(new Date(message.at).toISOString())));
+    dom.chatLog.append(bubble);
+  }
+  dom.chatLog.scrollTop = dom.chatLog.scrollHeight;
+}
+
+function pushChat(role, text) {
+  state.chat.push({ role, text, at: Date.now() });
+  if (state.chat.length > 80) state.chat.splice(0, state.chat.length - 80);
+  renderChatLog();
+}
+
+async function sendChat(text) {
+  pushChat('user', text);
+  if (state.chatMode === 'create') {
+    await createTaskFromChat(text);
+    return;
+  }
+  const answer = answerChat(text);
+  // 稍等一拍，避免气泡瞬间出现显得像回显
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  pushChat('bot', answer);
+}
+
+async function runChatAction(action) {
+  if (!state.taskId) {
+    pushChat('system', '先在左栏选一条任务');
+    return;
+  }
+  pushChat('system', `已触发：${action === 'run' ? '运行代码链路' : '评审与门禁'}`);
+  if (action === 'run') await runChain();
+  else if (action === 'review') await runReview();
+}
+
+function nodeCard(nodeId) {
+  return state.cards.find((card) => card.node === String(nodeId).toUpperCase()) || null;
+}
+
+function describeCard(card) {
+  const status = STATUS_TEXT[card.status] || card.status;
+  const lines = [`${card.node} ${card.title}：${status}`];
+  if (card.summary) lines.push(card.summary);
+  lines.push(
+    `耗时 ${formatDuration(card.duration_ms)} · token ${formatTokens(card.tokens)} · 证据 ${card.evidence_count} 个`,
+  );
+  if (card.attempts > 1) lines.push(`执行了 ${card.attempts} 次`);
+  return lines.join('\n');
+}
+
+function answerChat(raw) {
+  const text = raw.trim();
+  if (!text) return '说点什么？';
+  if (!state.task) return '先在左栏选一条任务，我才能回答节点层面的问题。';
+
+  const task = state.task;
+  const cards = state.cards;
+  const lower = text.toLowerCase();
+
+  const nodeHit = text.match(/\b([NRGD]\d)\b/i);
+  if (nodeHit) {
+    const card = nodeCard(nodeHit[1]);
+    return card ? describeCard(card) : `这条任务里没有 ${nodeHit[1].toUpperCase()} 这个节点（Demo 只跑 12 个节点）。`;
+  }
+
+  if (/卡在|卡住|失败|阻塞|blocked|failed/i.test(text)) {
+    const bad = cards.find((card) => ['failed', 'blocked'].includes(card.status));
+    if (!bad) {
+      const running = cards.find((card) => card.status === 'running');
+      if (running) return `没有失败节点；当前正在跑 ${running.node} ${running.title}。`;
+      const pending = cards.find((card) => card.status === 'pending');
+      if (pending) return `没有失败节点；下一个待执行的是 ${pending.node} ${pending.title}。`;
+      return '没有失败或阻塞的节点，12 个节点都跑完了。';
+    }
+    const lines = [`卡在 ${bad.node} ${bad.title}（${STATUS_TEXT[bad.status] || bad.status}）。`];
+    if (bad.summary) lines.push(bad.summary);
+    lines.push('点开这个节点卡，在「日志」页签能看到失败事件与错误详情。');
+    return lines.join('\n');
+  }
+
+  if (/下一步|接下来|该干什么|怎么做/.test(text)) {
+    const gate = nodeCard('G2');
+    const hasPatch = nodeCard('N6') && ['succeeded', 'warning', 'blocked'].includes(nodeCard('N6').status);
+    const gateOk = gate && ['succeeded', 'warning'].includes(gate.status);
+    if (!hasPatch) return '下一步：点「运行代码链路」，跑 N1 上下文装配 → N2 定向生成 → N6 交付封装。';
+    if (!gate) return '补丁已经有了。下一步：点「评审与门禁」，跑 R1/R2/R6 与 G2 五项检查。';
+    if (!gateOk) return '门禁没通过，先按评审报告修问题再重跑「评审与门禁」；阻断项在节点详情里。';
+    if (task.state === 'DELIVERED') return `这条任务已经 DELIVERED（提交 ${task.branch || ''}）。可以打开「交付报告」看 PR.md。`;
+    return '门禁已通过。下一步：点「提交与 PR」，生成分支、提交与九段式 PR 描述。';
+  }
+
+  if (/门禁|gate|检查/.test(lower)) {
+    const gate = nodeCard('G2');
+    if (!gate) return '还没跑过门禁。先运行代码链路出补丁，再点「评审与门禁」。';
+    return [
+      `G2 增量质量门禁：${STATUS_TEXT[gate.status] || gate.status}`,
+      gate.summary || '',
+      '门禁看五项：增量静态检查、评审 hash 是否与当前补丁一致、.meta 完整性、资源合法性、依赖完整性。',
+      '过不了通常先看「评审与门禁」里的阻断项。',
+    ].filter(Boolean).join('\n');
+  }
+
+  if (/trace/i.test(lower)) {
+    return `TraceID：${task.trace_id}\n可以用它反查提交：git log --grep=${task.trace_id}`;
+  }
+
+  if (/指标|metric|异常/.test(text)) {
+    return '指标在右上角「指标与归因」里：四个数（成功率/首轮通过率/平均耗时/平均轮次）+ 异常下钻四层归因。';
+  }
+
+  if (/上下文|检索|召回|N1/i.test(text)) {
+    const card = nodeCard('N1');
+    return card ? describeCard(card) + '\n装配清单与裁剪记录在节点详情的「输入」页签。' : 'N1 还没跑，先运行代码链路。';
+  }
+
+  if (/提交|commit|pr/i.test(text)) {
+    const g6 = nodeCard('G6');
+    if (!g6) return '还没提交。门禁通过后点「提交与 PR」。';
+    return `${describeCard(g6)}\nPR.md 全文在「交付报告」页签。`;
+  }
+
+  const summary = `${task.title}（${TASK_STATE_TEXT[task.state] || task.state}，rev ${task.rev}）`;
+  const done = cards.filter((card) => ['succeeded', 'warning'].includes(card.status)).length;
+  return `${summary}：${done}/${cards.length} 个节点完成。\n可以问我「卡在哪」「下一步」「门禁」，或者直接说节点号。`;
+}
+
+/* ---------- 三栏拖拽调节 ---------- */
+
+const MIN_LEFT = 220;
+const MIN_CENTER = 420;
+const MIN_RIGHT = 260;
+const DEFAULT_LEFT = 300;
+const DEFAULT_RIGHT = 340;
+const SPLITTER_TOTAL = 16;
+
+function clamp(value, min, max) {
+  return Math.min(Math.max(value, min), Math.max(min, max));
+}
+
+function applyWidths() {
+  dom.layout.style.setProperty('--left-w', `${Math.round(state.leftW)}px`);
+  dom.layout.style.setProperty('--right-w', `${Math.round(state.rightW)}px`);
+}
+
+function persistWidths() {
+  try {
+    localStorage.setItem(
+      'gdc.layout',
+      JSON.stringify({ left: Math.round(state.leftW), right: Math.round(state.rightW) }),
+    );
+  } catch {
+    /* 隐私模式下 localStorage 会抛错，忽略即可 */
+  }
+}
+
+function restoreWidths() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('gdc.layout') || '{}');
+    if (Number.isFinite(saved.left)) state.leftW = saved.left;
+    if (Number.isFinite(saved.right)) state.rightW = saved.right;
+  } catch {
+    /* 存档损坏就按默认宽度 */
+  }
+  const total = dom.layout.clientWidth || window.innerWidth;
+  state.leftW = clamp(state.leftW, MIN_LEFT, total - MIN_CENTER - MIN_RIGHT - SPLITTER_TOTAL);
+  state.rightW = clamp(state.rightW, MIN_RIGHT, total - state.leftW - MIN_CENTER - SPLITTER_TOTAL);
+  applyWidths();
+}
+
+function resetWidth(side) {
+  if (side === 'left') state.leftW = DEFAULT_LEFT;
+  else state.rightW = DEFAULT_RIGHT;
+  restoreWidths();
+  persistWidths();
+}
+
+function bindSplitter(handle, side) {
+  handle.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    handle.classList.add('is-dragging');
+    document.body.classList.add('is-resizing');
+    try {
+      handle.setPointerCapture(event.pointerId);
+    } catch {
+      /* 某些浏览器不支持捕获，拖拽仍可继续 */
+    }
+
+    const startX = event.clientX;
+    const startLeft = state.leftW;
+    const startRight = state.rightW;
+    const width = dom.layout.clientWidth;
+
+    const onMove = (moveEvent) => {
+      const dx = moveEvent.clientX - startX;
+      if (side === 'left') {
+        state.leftW = clamp(
+          startLeft + dx,
+          MIN_LEFT,
+          width - state.rightW - MIN_CENTER - SPLITTER_TOTAL,
+        );
+      } else {
+        state.rightW = clamp(
+          startRight - dx,
+          MIN_RIGHT,
+          width - state.leftW - MIN_CENTER - SPLITTER_TOTAL,
+        );
+      }
+      applyWidths();
+    };
+
+    const onUp = () => {
+      handle.classList.remove('is-dragging');
+      document.body.classList.remove('is-resizing');
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', onUp);
+      handle.removeEventListener('pointercancel', onUp);
+      persistWidths();
+    };
+
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', onUp);
+    handle.addEventListener('pointercancel', onUp);
+  });
+
+  handle.addEventListener('keydown', (event) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(event.key)) return;
+    event.preventDefault();
+    if (event.key === 'Home') {
+      resetWidth(side);
+      return;
+    }
+    const delta = event.key === 'ArrowLeft' ? -16 : 16;
+    const width = dom.layout.clientWidth;
+    if (side === 'left') {
+      state.leftW = clamp(state.leftW + delta, MIN_LEFT, width - state.rightW - MIN_CENTER - SPLITTER_TOTAL);
+    } else {
+      state.rightW = clamp(state.rightW - delta, MIN_RIGHT, width - state.leftW - MIN_CENTER - SPLITTER_TOTAL);
+    }
+    applyWidths();
+    persistWidths();
+  });
+
+  handle.addEventListener('dblclick', () => resetWidth(side));
+}
+
+function initSplitters() {
+  restoreWidths();
+  bindSplitter(dom.splitterLeft, 'left');
+  bindSplitter(dom.splitterRight, 'right');
+  window.addEventListener('resize', () => {
+    const width = dom.layout.clientWidth;
+    const maxLeft = width - state.rightW - MIN_CENTER - SPLITTER_TOTAL;
+    const maxRight = width - state.leftW - MIN_CENTER - SPLITTER_TOTAL;
+    state.leftW = clamp(state.leftW, MIN_LEFT, maxLeft);
+    state.rightW = clamp(state.rightW, MIN_RIGHT, maxRight);
+    applyWidths();
+  });
+}
+
+function initWorkspaceBlocks() {
+  for (const head of document.querySelectorAll('.ws-block-head')) {
+    head.addEventListener('click', () => {
+      const block = head.closest('.ws-block');
+      const collapsed = block.classList.toggle('is-collapsed');
+      head.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    });
+  }
+}
+
 /* ---------- 事件绑定 ---------- */
 
 function bindEvents() {
-  dom.newTaskForm.addEventListener('submit', createTask);
-
   let searchTimer = null;
   dom.search.addEventListener('input', () => {
     state.search = dom.search.value.trim();
@@ -1100,6 +1964,8 @@ function bindEvents() {
     if (state.task) copyText(state.task.trace_id);
   });
 
+  dom.nodeBack.addEventListener('click', closeNode);
+
   for (const tab of document.querySelectorAll('[data-tab]')) {
     tab.addEventListener('click', () => switchCenterTab(tab.dataset.tab));
   }
@@ -1119,19 +1985,39 @@ function bindEvents() {
     }
     submitSkip();
   });
+
+  dom.openMetrics.addEventListener('click', openMetrics);
+  dom.metricsClose.addEventListener('click', closeMetrics);
+  dom.metricsRefresh.addEventListener('click', () => loadMetrics());
+  dom.metricsRecord.addEventListener('click', recordMetricWindow);
+  dom.metricsWindow.addEventListener('change', () => {
+    state.metricsWindow = dom.metricsWindow.value;
+    state.attribution = null;
+    dom.metricsAttribution.hidden = true;
+    loadMetrics();
+  });
+  dom.goldenRun.addEventListener('click', runGolden);
 }
 
 /* ---------- 启动 ---------- */
 
 async function boot() {
   bindEvents();
+  initSplitters();
+  initWorkspaceBlocks();
+  initChat();
   await loadProjects();
   await loadTasks();
+  await loadFiles({ quiet: true });
   state.listTimer = setInterval(loadTasks, LIST_POLL_MS);
 
   const params = new URLSearchParams(location.search);
   const taskId = params.get('task');
   const nodeId = params.get('node');
+  if (params.get('panel') === 'metrics') {
+    await openMetrics();
+    return;
+  }
   if (taskId) {
     await selectTask(taskId);
     if (nodeId) {

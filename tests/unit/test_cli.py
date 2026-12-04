@@ -76,3 +76,41 @@ def test_parser_accepts_commit_run(tmp_path: Path) -> None:
 def test_parser_rejects_unknown_commit_type() -> None:
     with pytest.raises(SystemExit):
         build_parser().parse_args(["commit", "run", str(TASK_ID), "--type", "wip"])
+
+
+def test_parser_accepts_metrics_commands() -> None:
+    parser = build_parser()
+
+    show = parser.parse_args(["metrics", "show", "--window", "24h"])
+    assert show.command == "metrics"
+    assert show.metrics_command == "show"
+    assert show.window == "24h"
+
+    attribute = parser.parse_args(
+        ["metrics", "attribute", "task.success_rate", "--project-id", str(TASK_ID)]
+    )
+    assert attribute.metric_id == "task.success_rate"
+    assert attribute.project_id == TASK_ID
+
+
+def test_parser_rejects_unknown_metric_id() -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["metrics", "attribute", "unknown.metric"])
+
+
+def test_parser_accepts_golden_run(tmp_path: Path) -> None:
+    args = build_parser().parse_args(["golden", "run", "--set", str(tmp_path / "gs.json")])
+
+    assert args.command == "golden"
+    assert args.golden_command == "run"
+    assert args.set == tmp_path / "gs.json"
+
+
+def test_golden_run_command_passes(capsys: pytest.CaptureFixture[str]) -> None:
+    from cli.main import main
+
+    assert main(["golden", "run"]) == 0
+    output = capsys.readouterr().out
+    assert "5/5 通过" in output
+    assert "gs-05" in output
+

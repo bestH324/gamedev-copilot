@@ -4,6 +4,7 @@
 默认跳过；运行：pytest -m integration
 """
 
+from datetime import UTC, datetime
 from uuid import UUID
 
 import pytest
@@ -11,7 +12,7 @@ from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from core.models import Project, Task, TaskEvent
+from core.models import MetricRecord, Project, Task, TaskEvent
 
 pytestmark = pytest.mark.integration
 
@@ -137,6 +138,61 @@ def test_duplicate_idempotency_key_is_rejected(migrated_db: str) -> None:
                     idempotency_key="dup-key",
                     actor="manager",
                     trace_id=task.trace_id,
+                )
+            )
+            with pytest.raises(IntegrityError):
+                session.flush()
+    finally:
+        engine.dispose()
+
+
+def test_metric_records_table_and_unique_window(migrated_db: str) -> None:
+    engine = create_engine(migrated_db)
+    try:
+        columns = {column["name"] for column in inspect(engine).get_columns("metric_records")}
+        assert {
+            "id",
+            "project_id",
+            "metric_id",
+            "window_start",
+            "window_end",
+            "value",
+            "unit",
+            "sample_size",
+            "source",
+            "dimensions",
+            "computed_at",
+        } <= columns
+
+        with Session(engine) as session:
+            project = Project(key="p_metric_schema", name="P", engine="unity")
+            session.add(project)
+            session.flush()
+            start = datetime(2026, 12, 1, tzinfo=UTC)
+            end = datetime(2026, 12, 8, tzinfo=UTC)
+            row = MetricRecord(
+                project_id=project.id,
+                metric_id="task.success_rate",
+                window_start=start,
+                window_end=end,
+                value=0.5,
+                unit="ratio",
+                sample_size=2,
+                source="events",
+            )
+            session.add(row)
+            session.commit()
+
+            session.add(
+                MetricRecord(
+                    project_id=project.id,
+                    metric_id="task.success_rate",
+                    window_start=start,
+                    window_end=end,
+                    value=0.6,
+                    unit="ratio",
+                    sample_size=3,
+                    source="events",
                 )
             )
             with pytest.raises(IntegrityError):

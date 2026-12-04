@@ -5,6 +5,7 @@ from pathlib import Path
 from core.artifacts import LocalArtifactStore
 from core.commit import CommitWorkspace, workspace_from_settings
 from core.indexer import DbCodeIndexer
+from core.metric_store import MetricStore
 from core.model_client import ModelClient, create_model_client
 from core.retrieval import Retriever
 from core.statestore import StateStore
@@ -13,6 +14,11 @@ from shared.settings import get_settings
 
 def get_state_store() -> StateStore:
     return StateStore()
+
+
+def get_metric_store() -> MetricStore:
+    """指标存储入口；测试可整体替换成不连库的替身。"""
+    return MetricStore()
 
 
 def get_artifacts() -> LocalArtifactStore:

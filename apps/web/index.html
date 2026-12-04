@@ -17,122 +17,251 @@
     </div>
     <div class="topbar-meta">
       <span id="project-label" class="muted"></span>
+      <button class="btn btn-ghost" id="open-metrics" type="button">指标与归因</button>
       <span id="conn-state" class="conn">连接中</span>
       <a class="link" href="/docs" target="_blank" rel="noreferrer">API 文档</a>
     </div>
   </header>
 
-  <main class="layout">
-    <aside class="left" aria-label="任务列表">
-      <form id="new-task" class="new-task">
-        <label for="requirement">新任务需求</label>
-        <textarea id="requirement" name="requirement" rows="3" maxlength="8000"
-          placeholder="例如：修复技能冷却负值导致的空引用" required></textarea>
-        <div class="new-task-row">
-          <input id="title" name="title" maxlength="200" placeholder="标题（留空取需求首行）" />
-          <button class="btn btn-primary" type="submit">创建任务</button>
-        </div>
-      </form>
-
-      <div class="list-tools">
-        <input id="search" type="search" placeholder="搜索标题 / TraceID / 任务号" />
-        <div class="filters" id="filters" role="group" aria-label="状态筛选">
-          <button class="chip is-active" type="button" data-state="">全部</button>
-          <button class="chip" type="button" data-state="PENDING">待执行</button>
-          <button class="chip" type="button" data-state="RUNNING">执行中</button>
-          <button class="chip" type="button" data-state="FAILED">失败</button>
-          <button class="chip" type="button" data-state="DELIVERED">已交付</button>
-        </div>
+  <main class="layout" id="layout">
+    <!-- 左栏：工作区（任务 + 文件树 + 文件预览） -->
+    <aside class="pane pane-left" id="pane-left" aria-label="工作区">
+      <div class="pane-head">
+        <h2>工作区</h2>
+        <span id="workspace-root" class="pane-head-note"></span>
       </div>
 
-      <ul id="task-list" class="task-list" aria-live="polite"></ul>
-      <p id="task-list-empty" class="empty">还没有任务：输入需求创建第一条</p>
+      <section class="ws-block" data-block="tasks">
+        <button class="ws-block-head" type="button" aria-expanded="true">
+          <span class="ws-caret" aria-hidden="true"></span>
+          <span class="ws-block-title">任务</span>
+          <span class="ws-count" id="task-count">0</span>
+        </button>
+        <div class="ws-block-body">
+          <div class="list-tools">
+            <input id="search" type="search" placeholder="搜索标题 / TraceID / 任务号" />
+            <div class="filters" id="filters" role="group" aria-label="状态筛选">
+              <button class="chip is-active" type="button" data-state="">全部</button>
+              <button class="chip" type="button" data-state="PENDING">待执行</button>
+              <button class="chip" type="button" data-state="RUNNING">执行中</button>
+              <button class="chip" type="button" data-state="FAILED">失败</button>
+              <button class="chip" type="button" data-state="DELIVERED">已交付</button>
+            </div>
+          </div>
+
+          <ul id="task-list" class="task-list" aria-live="polite"></ul>
+          <p id="task-list-empty" class="empty">还没有任务：在右侧「对话」里切到「新建任务」，输入一句需求即可</p>
+        </div>
+      </section>
+
+      <section class="ws-block" data-block="files">
+        <button class="ws-block-head" type="button" aria-expanded="true">
+          <span class="ws-caret" aria-hidden="true"></span>
+          <span class="ws-block-title">工作区文件</span>
+          <span class="ws-count" id="file-count">0</span>
+        </button>
+        <div class="ws-block-body">
+          <p id="file-index-note" class="ws-note">索引状态加载中…</p>
+          <div id="file-tree" class="file-tree" role="tree" aria-label="仓库文件"></div>
+          <div class="file-preview-wrap">
+            <div class="file-preview-head">
+              <span id="file-preview-path" class="mono">未选择文件</span>
+              <span id="file-preview-note" class="muted"></span>
+            </div>
+            <pre id="file-preview" class="file-preview">点击上面的文件查看内容</pre>
+          </div>
+        </div>
+      </section>
     </aside>
 
-    <section class="center" aria-label="任务执行">
+    <div class="splitter" id="splitter-left" role="separator" aria-orientation="vertical"
+      aria-label="拖动调整左栏宽度" tabindex="0"></div>
+
+    <!-- 中栏：节点画布 + 节点下钻（节点内容只在这里出现） -->
+    <section class="pane pane-center" id="pane-center" aria-label="节点">
       <div id="task-placeholder" class="placeholder">
         <h2>选一条任务开始</h2>
-        <p>左侧创建或选择任务；创建后点「运行代码链路」跑 N1 → N2 → N6，再依次评审与提交。</p>
+        <p>左栏创建或选择任务；创建后点「运行代码链路」跑 N1 → N2 → N6，再依次评审与提交。</p>
       </div>
 
       <div id="task-view" class="task-view" hidden>
-        <header class="task-head">
-          <div class="task-head-main">
-            <div class="task-head-title">
-              <h2 id="task-title"></h2>
-              <span id="task-level" class="badge level"></span>
-              <span id="task-state" class="state"></span>
-            </div>
-            <div class="task-head-meta">
-              <span id="task-trace" class="mono"></span>
-              <button class="btn btn-ghost" id="copy-trace" type="button">复制 TraceID</button>
-              <span id="task-rev" class="muted"></span>
+        <div class="center-stage" id="center-stage">
+          <div class="stage stage-canvas" id="stage-canvas">
+            <header class="task-head">
+              <div class="task-head-main">
+                <div class="task-head-title">
+                  <h2 id="task-title"></h2>
+                  <span id="task-level" class="badge level"></span>
+                  <span id="task-state" class="state"></span>
+                </div>
+                <div class="task-head-meta">
+                  <span id="task-trace" class="mono"></span>
+                  <button class="btn btn-ghost" id="copy-trace" type="button">复制 TraceID</button>
+                  <span id="task-rev" class="muted"></span>
+                </div>
+              </div>
+              <div class="task-head-actions" id="task-actions">
+                <button class="btn" type="button" data-action="run">运行代码链路</button>
+                <button class="btn" type="button" data-action="review">评审与门禁</button>
+                <button class="btn" type="button" data-action="commit">提交与 PR</button>
+                <button class="btn btn-ghost" type="button" data-action="refresh">刷新</button>
+              </div>
+            </header>
+
+            <nav class="center-tabs" role="tablist" aria-label="任务视图">
+              <button class="tab is-active" type="button" role="tab" data-tab="timeline">节点画布</button>
+              <button class="tab" type="button" role="tab" data-tab="delivery">交付报告</button>
+            </nav>
+
+            <div id="timeline-view" class="canvas" role="tabpanel"></div>
+
+            <div id="delivery-view" class="delivery" role="tabpanel" hidden>
+              <div id="delivery-stats" class="stat-grid"></div>
+              <div id="delivery-report" class="panel" hidden>
+                <div class="panel-head">
+                  <h3>交付报告</h3>
+                  <span id="delivery-report-id" class="muted"></span>
+                </div>
+                <div id="delivery-report-body" class="section-body"></div>
+              </div>
+              <div id="delivery-meta" class="meta-grid"></div>
+              <div class="panel">
+                <div class="panel-head">
+                  <h3>PR.md</h3>
+                  <span id="delivery-md-state" class="muted"></span>
+                </div>
+                <pre id="delivery-markdown" class="pre">尚未生成交付报告：先跑评审与门禁，再提交。</pre>
+              </div>
             </div>
           </div>
-          <div class="task-head-actions" id="task-actions">
-            <button class="btn" type="button" data-action="run">运行代码链路</button>
-            <button class="btn" type="button" data-action="review">评审与门禁</button>
-            <button class="btn" type="button" data-action="commit">提交与 PR</button>
-            <button class="btn btn-ghost" type="button" data-action="refresh">刷新</button>
-          </div>
-        </header>
 
-        <nav class="center-tabs" role="tablist" aria-label="任务视图">
-          <button class="tab is-active" type="button" role="tab" data-tab="timeline">节点时间线</button>
-          <button class="tab" type="button" role="tab" data-tab="delivery">交付报告</button>
-        </nav>
+          <div class="stage stage-node" id="stage-node" aria-hidden="true">
+            <header class="node-head">
+              <button class="btn btn-ghost crumb-back" id="node-back" type="button">返回画布</button>
+              <nav class="crumb" id="node-crumb" aria-label="当前位置"></nav>
+            </header>
 
-        <div id="timeline-view" class="timeline" role="tabpanel"></div>
+            <div id="detail-view" class="node-detail" hidden>
+              <div class="detail-head">
+                <div class="detail-title">
+                  <span id="detail-node" class="node-id"></span>
+                  <h3 id="detail-name"></h3>
+                </div>
+                <span id="detail-status" class="state"></span>
+              </div>
 
-        <div id="delivery-view" class="delivery" role="tabpanel" hidden>
-          <div id="delivery-stats" class="stat-grid"></div>
-          <div id="delivery-report" class="panel" hidden>
-            <div class="panel-head">
-              <h3>交付报告</h3>
-              <span id="delivery-report-id" class="muted"></span>
+              <div class="detail-metrics" id="detail-metrics"></div>
+
+              <nav class="detail-tabs" role="tablist" aria-label="节点详情视图">
+                <button class="tab is-active" type="button" data-dtab="overview">概览</button>
+                <button class="tab" type="button" data-dtab="input">输入</button>
+                <button class="tab" type="button" data-dtab="output">输出</button>
+                <button class="tab" type="button" data-dtab="logs">日志</button>
+              </nav>
+
+              <div id="detail-body" class="detail-body"></div>
+              <footer class="detail-actions" id="detail-actions"></footer>
             </div>
-            <div id="delivery-report-body" class="section-body"></div>
-          </div>
-          <div id="delivery-meta" class="meta-grid"></div>
-          <div class="panel">
-            <div class="panel-head">
-              <h3>PR.md</h3>
-              <span id="delivery-md-state" class="muted"></span>
+
+            <div id="detail-placeholder" class="placeholder small">
+              <h3>节点详情</h3>
+              <p>点击画布上的节点卡，查看概览、输入、输出与日志。</p>
             </div>
-            <pre id="delivery-markdown" class="pre">尚未生成交付报告：先跑评审与门禁，再提交。</pre>
           </div>
         </div>
       </div>
     </section>
 
-    <aside class="right" id="detail" aria-label="节点详情">
-      <div id="detail-placeholder" class="placeholder small">
-        <h3>节点详情</h3>
-        <p>点击中间时间线上的节点卡，查看概览、输入、输出与日志。</p>
+    <div class="splitter" id="splitter-right" role="separator" aria-orientation="vertical"
+      aria-label="拖动调整右栏宽度" tabindex="0"></div>
+
+    <!-- 右栏：对话 -->
+    <aside class="pane pane-right" id="pane-right" aria-label="对话">
+      <div class="pane-head">
+        <h2>对话</h2>
+        <div class="chat-mode" role="tablist" aria-label="对话模式">
+          <button class="mode-btn is-active" type="button" role="tab" data-mode="ask">问答</button>
+          <button class="mode-btn" type="button" role="tab" data-mode="create">新建任务</button>
+        </div>
       </div>
 
-      <div id="detail-view" hidden>
-        <header class="detail-head">
-          <div class="detail-title">
-            <span id="detail-node" class="node-id"></span>
-            <h3 id="detail-name"></h3>
+      <div class="chat" id="chat">
+        <div class="chat-log" id="chat-log" aria-live="polite"></div>
+        <div class="chat-quick" id="chat-quick"></div>
+        <form class="chat-input" id="chat-form">
+          <textarea id="chat-text" rows="2" maxlength="2000"
+            placeholder="问：这个任务卡在哪 / N2 做了什么 / 下一步该干什么"></textarea>
+          <div class="chat-input-row">
+            <span class="muted">Enter 发送 · Shift+Enter 换行</span>
+            <button class="btn btn-primary" type="submit">发送</button>
           </div>
-          <span id="detail-status" class="state"></span>
-        </header>
-
-        <div class="detail-metrics" id="detail-metrics"></div>
-
-        <nav class="detail-tabs" role="tablist" aria-label="节点详情视图">
-          <button class="tab is-active" type="button" data-dtab="overview">概览</button>
-          <button class="tab" type="button" data-dtab="input">输入</button>
-          <button class="tab" type="button" data-dtab="output">输出</button>
-          <button class="tab" type="button" data-dtab="logs">日志</button>
-        </nav>
-
-        <div id="detail-body" class="detail-body"></div>
-        <footer class="detail-actions" id="detail-actions"></footer>
+        </form>
       </div>
     </aside>
+  </main>
+
+  <main id="metrics-view" class="metrics-page" hidden>
+    <header class="metrics-head">
+      <div>
+        <h2>指标与归因</h2>
+        <p id="metrics-meta" class="muted"></p>
+      </div>
+      <div class="metrics-actions">
+        <label class="muted" for="metrics-window">窗口</label>
+        <select id="metrics-window">
+          <option value="7d">近 7 天</option>
+          <option value="14d">近 14 天</option>
+          <option value="30d">近 30 天</option>
+        </select>
+        <button class="btn" id="metrics-refresh" type="button">刷新</button>
+        <button class="btn" id="metrics-record" type="button">记录本周指标</button>
+        <button class="btn btn-ghost" id="metrics-close" type="button">返回工作台</button>
+      </div>
+    </header>
+
+    <div id="metrics-cards" class="stat-grid"></div>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h3>异常</h3>
+        <span id="metrics-anomaly-note" class="muted"></span>
+      </div>
+      <div id="metrics-anomalies" class="anomaly-list"></div>
+    </section>
+
+    <section id="metrics-attribution" class="panel" hidden>
+      <div class="panel-head">
+        <h3>四层归因</h3>
+        <span id="metrics-attribution-id" class="muted"></span>
+      </div>
+      <div class="section-body">
+        <p id="metrics-attribution-conclusion" class="conclusion"></p>
+        <div id="metrics-layers" class="layer-list"></div>
+        <div id="metrics-root-causes" class="root-causes"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h3>Golden Set 回归</h3>
+        <span id="metrics-golden-meta" class="muted"></span>
+      </div>
+      <div class="section-body">
+        <div class="metrics-actions">
+          <button class="btn" id="golden-run" type="button">跑回归</button>
+          <span class="muted">5 个确定性用例：通过 / warning / severe / 命名 / 资源门禁</span>
+        </div>
+        <div id="golden-results" class="golden-results"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h3>metric_records</h3>
+        <span id="metrics-records-meta" class="muted"></span>
+      </div>
+      <div id="metrics-records-body" class="records-body"></div>
+    </section>
   </main>
 
   <dialog id="reason-dialog" class="dialog">

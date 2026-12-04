@@ -130,6 +130,57 @@ class HookStatus(StrEnum):
     FAILED = "failed"
 
 
+class MetricId(StrEnum):
+    """第十步的四个核心指标（第 16.2 章 / 第 11.3 章）。
+
+    值一旦发布不可改名：`metric_records.metric_id` 与接口字段都用这些值。
+    """
+
+    TASK_SUCCESS_RATE = "task.success_rate"
+    FIRST_PASS_RATE = "capability.codegen.first_pass_rate"
+    AVG_DURATION_MS = "latency.avg_task_ms"
+    AVG_ROUNDS = "efficiency.avg_rounds"
+
+
+class MetricStatus(StrEnum):
+    """指标与上周基线的比较结论（第 16.2 章第十步）。
+
+    异常规则只有一条：higher_better 低于基线 10%（或 lower_better 高于 10%）。
+    """
+
+    OK = "ok"
+    ANOMALY = "anomaly"
+    NO_BASELINE = "no_baseline"
+    NO_SAMPLE = "no_sample"
+
+
+class ErrorFamily(StrEnum):
+    """错误分类树（第 11.7.4 章 A–H）；Demo 只做可规则判定的映射。"""
+
+    A_RETRIEVAL = "A"
+    B_CONTEXT = "B"
+    C_GENERATION = "C"
+    D_REVIEW = "D"
+    E_DEBUG = "E"
+    F_COMMIT = "F"
+    G_GAME = "G"
+    H_ENGINEERING = "H"
+
+
+class RootCauseCode(StrEnum):
+    """根因要素（第 11.7.5 章 K1–K9）。"""
+
+    K1_CONTEXT_MISSING = "K1"
+    K2_RETRIEVAL_MISSED = "K2"
+    K3_PROMPT_DEFECT = "K3"
+    K4_RULE_MISSING = "K4"
+    K5_MODEL_LIMIT = "K5"
+    K6_TOOL_DEFECT = "K6"
+    K7_UNCLEAR_TASK = "K7"
+    K8_ENGINEERING = "K8"
+    K9_KNOWLEDGE_MISSING = "K9"
+
+
 class ErrorCode(StrEnum):
     """统一错误信封的错误码（第 15.5.1 章）。"""
 

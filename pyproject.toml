@@ -29,6 +29,8 @@ dev = [
   "pytest-asyncio>=0.24,<1.0",
   "ruff>=0.8,<1.0",
   "mypy>=1.13,<2.0",
+  # 第十一步的录屏脚本要合成 GIF；只要录屏时才用得到
+  "pillow>=11,<13",
 ]
 
 [project.scripts]

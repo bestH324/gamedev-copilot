@@ -1,0 +1,71 @@
+{
+  "version": "gs_2026_12",
+  "description": "第十步 Golden Set：5 个确定性评审用例，覆盖通过 / 警告 / 阻断 / 命名 / 资源门禁五类结论。来自 Demo 目标仓库与真实评审规则的失败样本，不用于训练。",
+  "cases": [
+    {
+      "case_id": "gs-01",
+      "title": "冷却钳制：干净的修复应通过",
+      "patch": "01-clean-fix.patch",
+      "note": "基线用例；任何规则误报都会让它先红。",
+      "expect": {
+        "verdict": "approve",
+        "severe": 0,
+        "warning": 0,
+        "gate": "pass",
+        "rule_ids": []
+      }
+    },
+    {
+      "case_id": "gs-02",
+      "title": "魔数硬编码：应出 warning 并被门禁警告",
+      "patch": "02-magic-number.patch",
+      "note": "`Mathf.Max(0, next) - 3` 的 3 是魔数，应提示提取常量。",
+      "expect": {
+        "verdict": "approve",
+        "severe": 0,
+        "warning": 1,
+        "gate": "warn",
+        "rule_ids": ["rule.review.magic-number-01"]
+      }
+    },
+    {
+      "case_id": "gs-03",
+      "title": "空实现：应 severe 并阻断提交",
+      "patch": "03-empty-impl.patch",
+      "note": "空方法体是未完成实现，门禁必须 block（第 16.2 章第七步完成标志）。",
+      "expect": {
+        "verdict": "reject",
+        "severe": 1,
+        "warning": 0,
+        "gate": "block",
+        "rule_ids": ["rule.review.empty-impl-01"]
+      }
+    },
+    {
+      "case_id": "gs-04",
+      "title": "命名不规范：public 成员应为 PascalCase",
+      "patch": "04-bad-naming.patch",
+      "note": "`public int bonus()` 触发命名规则，属 warning 不阻断。",
+      "expect": {
+        "verdict": "approve",
+        "severe": 0,
+        "warning": 1,
+        "gate": "warn",
+        "rule_ids": ["rule.review.naming-01"]
+      }
+    },
+    {
+      "case_id": "gs-05",
+      "title": "新增资产缺 .meta：评审放过、门禁必须拦住",
+      "patch": "05-missing-meta.patch",
+      "note": "演示评审与门禁正交：R6 approve，但 M1 的 .meta 校验让 G2 block。",
+      "expect": {
+        "verdict": "approve",
+        "severe": 0,
+        "warning": 0,
+        "gate": "block",
+        "rule_ids": []
+      }
+    }
+  ]
+}

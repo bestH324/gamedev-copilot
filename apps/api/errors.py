@@ -17,6 +17,8 @@ from core.errors import (
     CommitHookError,
     CommitInputError,
     CommitNotFound,
+    GoldenSetError,
+    MetricInputError,
     NodeActionError,
     NodeNotFound,
     PatchApplyError,
@@ -25,6 +27,7 @@ from core.errors import (
     ReviewNotFound,
     RevisionConflict,
     TaskNotFound,
+    WorkspacePathError,
 )
 from core.indexer import IndexUnavailable
 from shared.enums import ErrorCode
@@ -142,6 +145,20 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(PatchApplyError)
     async def _patch_apply_error(_: Request, exc: PatchApplyError) -> JSONResponse:
         return error_response(ErrorCode.STATE_CONFLICT, str(exc), status_code=409)
+
+    @app.exception_handler(MetricInputError)
+    async def _metric_input_error(_: Request, exc: MetricInputError) -> JSONResponse:
+        return error_response(ErrorCode.VALIDATION_ERROR, str(exc), status_code=422)
+
+    @app.exception_handler(GoldenSetError)
+    async def _golden_set_error(_: Request, exc: GoldenSetError) -> JSONResponse:
+        # Golden Set 是随代码发布的资产；缺失/损坏说明部署不完整，不是客户端参数问题
+        return error_response(ErrorCode.INTERNAL, str(exc), status_code=500)
+
+    @app.exception_handler(WorkspacePathError)
+    async def _workspace_path_error(_: Request, exc: WorkspacePathError) -> JSONResponse:
+        # 越界 / 不存在 / 二进制：预览请求本身有问题，不是服务端故障
+        return error_response(ErrorCode.NOT_FOUND, str(exc), status_code=404)
 
     @app.exception_handler(NodeExecutionError)
     async def _node_execution_error(_: Request, exc: NodeExecutionError) -> JSONResponse:
