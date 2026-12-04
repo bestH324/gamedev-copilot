@@ -136,6 +136,7 @@ class NodeExecutor:
                 EventType.NODE_COMPLETED,
                 NodeCompletedPayload(
                     node=node.node_id,
+                    status=product.status,
                     summary=product.summary,
                     artifacts=product.artifacts,
                     evidence=product.evidence,
@@ -149,7 +150,7 @@ class NodeExecutor:
             return NodeRunRecord(
                 node_id=node.node_id,
                 title=node.title,
-                status="succeeded",
+                status=product.status.value,
                 attempts=attempt,
                 rev=completed.rev,
                 summary=product.summary,

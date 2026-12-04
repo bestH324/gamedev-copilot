@@ -2,3 +2,5 @@
 *.png binary
 *.jpg binary
 *.ico binary
+# patch 的空白上下文行本身以空格结尾，不做 whitespace 检查
+examples/review/*.patch -whitespace

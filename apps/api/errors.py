@@ -11,7 +11,13 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from core.errors import ProjectNotFound, RevisionConflict, TaskNotFound
+from core.errors import (
+    ProjectNotFound,
+    ReviewInputError,
+    ReviewNotFound,
+    RevisionConflict,
+    TaskNotFound,
+)
 from core.indexer import IndexUnavailable
 from shared.enums import ErrorCode
 
@@ -74,6 +80,15 @@ def install_error_handlers(app: FastAPI) -> None:
             details={"expected_rev": exc.expected, "current_rev": exc.current},
             trace_id=exc.trace_id,
         )
+
+    @app.exception_handler(ReviewInputError)
+    async def _review_input_error(_: Request, exc: ReviewInputError) -> JSONResponse:
+        # 还没跑 N6 / 补丁丢失：不是 500，客户端应先完成上一步
+        return error_response(ErrorCode.STATE_CONFLICT, str(exc), status_code=409)
+
+    @app.exception_handler(ReviewNotFound)
+    async def _review_not_found(_: Request, exc: ReviewNotFound) -> JSONResponse:
+        return error_response(ErrorCode.NOT_FOUND, str(exc), status_code=404)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:

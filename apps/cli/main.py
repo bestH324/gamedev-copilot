@@ -8,6 +8,7 @@
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from collections.abc import Sequence
@@ -18,20 +19,26 @@ from sqlalchemy import select
 
 from chain.codegen import ChainRun, run_codegen_chain
 from chain.executor import NodeExecutionError
+from chain.review import ReviewRun, review_patch_offline, run_review_chain
 from core.artifacts import LocalArtifactStore
 from core.db import dispose_engine, get_session_factory
 from core.demo_project import ensure_demo_repo
-from core.errors import TaskNotFound
+from core.errors import ReviewInputError, TaskNotFound
+from core.gate import GateResult
 from core.indexer import DbCodeIndexer
 from core.model_client import ModelNotConfigured, create_model_client
 from core.models import Project
 from core.retrieval import Retriever
+from core.review import ReviewReport
 from core.statestore import StateStore
+from shared.enums import GateVerdict
 from shared.logging import setup_logging
 from shared.settings import Settings, get_settings
 
 PATCH_NAME = "patch.diff"
 CONTEXT_NAME = "context.json"
+REPORT_NAME = "review.json"
+GATE_NAME = "gate.json"
 
 
 def _uuid_arg(raw: str) -> UUID:
@@ -70,6 +77,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="项目 UUID（默认 key=demo 的种子项目）",
     )
     build.add_argument("--force", action="store_true", help="忽略 sha 比对，强制重建")
+
+    review = subparsers.add_parser("review", help="评审与门禁操作")
+    review_subparsers = review.add_subparsers(dest="review_command", required=True)
+    review_run = review_subparsers.add_parser("run", help="跑 R1/R2/R6 与 G2 门禁")
+    review_run.add_argument("task_id", type=_uuid_arg, help="任务 UUID")
+    review_check = review_subparsers.add_parser(
+        "check", help="离线检查一个 patch（不写事件/产物）"
+    )
+    review_check.add_argument("--patch", type=Path, required=True, help="统一 diff 文件")
+    review_check.add_argument(
+        "--warning-threshold",
+        type=int,
+        default=None,
+        help="warning 超过该值给 conditional（默认取配置）",
+    )
     return parser
 
 
@@ -103,6 +125,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "index" and args.index_command == "build":
         return asyncio.run(_build_index(args, settings))
+
+    if args.command == "review" and args.review_command == "run":
+        return asyncio.run(_run_review(args.task_id, settings))
+
+    if args.command == "review" and args.review_command == "check":
+        return _review_check(args, settings)
 
     parser.error("未知命令")  # pragma: no cover - argparse 已拦住
     return 2
@@ -147,6 +175,123 @@ async def _build_index(args: argparse.Namespace, settings: Settings) -> int:
         for path in stats.parse_errors[:10]:
             print(f"        {path}")
     return 0
+
+
+async def _run_review(task_id: UUID, settings: Settings) -> int:
+    store = StateStore()
+    artifacts = LocalArtifactStore(settings.artifacts_dir)
+    try:
+        result = await run_review_chain(
+            task_id,
+            store=store,
+            artifacts=artifacts,
+            warning_threshold=settings.review_warning_threshold,
+        )
+    except TaskNotFound as exc:
+        print(f"任务不存在：{exc}", file=sys.stderr)
+        return 2
+    except ReviewInputError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    finally:
+        await dispose_engine()
+
+    _print_review(result, settings)
+    if result.gate is not None and result.gate.verdict is GateVerdict.BLOCK:
+        return 1
+    return 0
+
+
+def _review_check(args: argparse.Namespace, settings: Settings) -> int:
+    path: Path = args.patch
+    if not path.exists():
+        print(f"补丁不存在：{path}", file=sys.stderr)
+        return 2
+    try:
+        patch = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"读取补丁失败：{exc}", file=sys.stderr)
+        return 2
+
+    threshold = (
+        args.warning_threshold
+        if args.warning_threshold is not None
+        else settings.review_warning_threshold
+    )
+    try:
+        scope, _, report, gate = review_patch_offline(
+            patch,
+            task_id=UUID(int=0),
+            trace_id="GDC-LOCAL",
+            warning_threshold=threshold,
+        )
+    except Exception as exc:  # noqa: BLE001 - CLI 统一打印可读错误
+        print(f"评审失败：{exc}", file=sys.stderr)
+        return 2
+
+    print(f"patch   {path.resolve()}")
+    print(f"范围    {len(scope.files)} 个文件，可评审 {scope.reviewed} 个")
+    _print_review_body(report, gate)
+    return 1 if gate.verdict is GateVerdict.BLOCK else 0
+
+
+def _print_review(result: ReviewRun, settings: Settings) -> None:
+    print(f"任务    {result.task_id}")
+    print(f"TraceID {result.trace_id}")
+
+    if result.skipped:
+        print("评审与门禁已完成，跳过执行（review_hash 一致）")
+    else:
+        for record in result.nodes:
+            mark = {
+                "blocked": "✗",
+                "warning": "⚠",
+                "failed": "✗",
+            }.get(record.status, "✓")
+            print(
+                f"{mark} {record.node_id} {record.title}  "
+                f"{record.duration_ms}ms  attempt={record.attempts}"
+            )
+            print(f"    {record.summary}")
+
+    if result.report is not None:
+        _print_review_body(result.report, result.gate)
+
+    report_path = settings.artifacts_dir / str(result.task_id) / REPORT_NAME
+    if report_path.exists():
+        print(f"报告    {report_path.resolve()}")
+    gate_path = settings.artifacts_dir / str(result.task_id) / GATE_NAME
+    if gate_path.exists():
+        print(f"门禁    {gate_path.resolve()}")
+
+
+def _print_review_body(report: ReviewReport, gate: GateResult | None) -> None:
+    print(
+        f"评审    {report.verdict.value}  "
+        f"severe={report.stats.severe} warning={report.stats.warning} "
+        f"suggestion={report.stats.suggestion}"
+    )
+    print(f"hash    {report.review_hash}")
+    for issue in report.issues:
+        print(
+            f"  {issue.id} [{issue.severity.value}] "
+            f"{issue.file}:{issue.line} {issue.rule_id}"
+        )
+        print(f"      {issue.message}")
+
+    if gate is None:
+        return
+    print(
+        f"门禁    {gate.verdict.value}  "
+        f"review_hash={gate.review_hash} current_hash={gate.current_hash}"
+    )
+    for name, check in gate.checks.items():
+        details = json.dumps(check.details, ensure_ascii=False)
+        print(f"  {name:<20} {check.status.value:<6} {details}")
+    for blocking in gate.blocking_issues:
+        print(f"  阻断  [{blocking.check}] {blocking.message}")
+        if blocking.file:
+            print(f"        {blocking.file}:{blocking.line or 0}")
 
 
 async def _demo_project_id() -> UUID:
@@ -202,8 +347,9 @@ def _print_report(report: ChainRun, settings: Settings) -> None:
                     f"  tokens={record.metrics['tokens_in']}"
                     f"/{record.metrics['tokens_out']}"
                 )
+            mark = {"blocked": "✗", "warning": "⚠", "failed": "✗"}.get(record.status, "✓")
             print(
-                f"✓ {record.node_id} {record.title}  "
+                f"{mark} {record.node_id} {record.title}  "
                 f"{record.duration_ms}ms  attempt={record.attempts}{token_note}"
             )
             print(f"    {record.summary}")

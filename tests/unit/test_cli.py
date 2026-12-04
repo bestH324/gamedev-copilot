@@ -1,5 +1,6 @@
-"""CLI 参数解析测试：`gdc task run <uuid>` 契约。"""
+"""CLI 参数解析测试：`gdc task run <uuid>` / `gdc review ...` 契约。"""
 
+from pathlib import Path
 from uuid import UUID
 
 import pytest
@@ -25,3 +26,22 @@ def test_parser_rejects_bad_uuid() -> None:
 def test_parser_requires_subcommand() -> None:
     with pytest.raises(SystemExit):
         build_parser().parse_args([])
+
+
+def test_parser_accepts_review_run() -> None:
+    args = build_parser().parse_args(["review", "run", str(TASK_ID)])
+
+    assert args.command == "review"
+    assert args.review_command == "run"
+    assert args.task_id == TASK_ID
+
+
+def test_parser_accepts_review_check(tmp_path: Path) -> None:
+    patch = tmp_path / "patch.diff"
+    patch.write_text("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n")
+
+    args = build_parser().parse_args(["review", "check", "--patch", str(patch)])
+
+    assert args.command == "review"
+    assert args.review_command == "check"
+    assert args.patch == patch

@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     # 单文件索引上限，挡住资源/日志等大文件
     index_max_file_bytes: int = Field(default=512_000, ge=1024)
 
+    # 评审与门禁（第七步）：warning 超过阈值才给 conditional（第 7.6.2 章）
+    review_warning_threshold: int = Field(default=5, ge=0, le=100)
+
     # 模型：Demo 默认 Mock，真实模型是可选展示路径（ADR-89）
     model_mock: bool = True
     # OpenAI 兼容网关，填到 /v1 为止；代码会拼 /chat/completions

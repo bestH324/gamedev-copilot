@@ -6,7 +6,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from core.gate import GateResult
 from core.replay import TaskView
+from core.review import ReviewReport
 from shared.enums import TaskLevel, TaskState
 
 
@@ -181,3 +183,16 @@ class RetrieveResponse(BaseModel):
     degraded: bool = False
     degraded_reason: str | None = None
     elapsed_ms: int = 0
+
+
+class ReviewRunResponse(BaseModel):
+    """`POST/GET /v1/tasks/{id}/review`：报告 + 门禁结论（第 7.6 / 9.2 章）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: UUID
+    trace_id: str
+    rev: int
+    report: ReviewReport | None = None
+    gate: GateResult | None = None
+    skipped: bool = False

@@ -11,6 +11,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.artifacts import ArtifactRef
+from shared.enums import NodeStatus
 
 Priority = Literal["P0", "P1", "P2", "P3"]
 
@@ -132,12 +133,17 @@ class CodeDeliveryPackage(BaseModel):
 
 
 class NodeProduct(BaseModel):
-    """节点产出摘要；执行器把它写进 NodeCompleted 事件。"""
+    """节点产出摘要；执行器把它写进 NodeCompleted 事件。
+
+    `status` 默认 succeeded；G2 门禁阻断时用 blocked，告警时用 warning，
+    这样节点时间线不必读 facts 就能看出"这一步拦住了"。
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     node: str
     summary: str = Field(max_length=2000)
+    status: NodeStatus = NodeStatus.SUCCEEDED
     artifacts: list[ArtifactRef] = Field(default_factory=list)
     evidence: list[str] = Field(default_factory=list)
     facts: dict[str, Any] = Field(default_factory=dict)

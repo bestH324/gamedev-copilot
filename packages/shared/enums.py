@@ -66,6 +66,48 @@ class EventType(StrEnum):
     TASK_SEALED = "TaskSealed"
 
 
+class ReviewSeverity(StrEnum):
+    """评审问题三级（第 7.4.2 章）：severe 阻断，warning 应修，suggestion 建议。"""
+
+    SEVERE = "severe"
+    WARNING = "warning"
+    SUGGESTION = "suggestion"
+
+
+class ReviewVerdict(StrEnum):
+    """评审结论（第 7.6.2 章）：由规则计算，不由模型决定。"""
+
+    APPROVE = "approve"
+    REJECT = "reject"
+    CONDITIONAL = "conditional"
+
+
+class ReviewExecution(StrEnum):
+    """评审流程执行状态（第 7.6.1 章），与 verdict 正交。"""
+
+    COMPLETED = "completed"
+    FAILED = "failed"
+    PARTIAL = "partial"
+
+
+class FixKind(StrEnum):
+    """修复建议类型（第 7.5.1 章）；Demo 只标注，不自动应用。"""
+
+    AUTO_SAFE = "auto_safe"
+    AUTO_VERIFIED = "auto_verified"
+    GUIDED = "guided"
+    MANUAL = "manual"
+    BLOCKED = "blocked"
+
+
+class GateVerdict(StrEnum):
+    """门禁结论（第 9.2.6 章）。"""
+
+    PASS = "pass"
+    WARN = "warn"
+    BLOCK = "block"
+
+
 class ErrorCode(StrEnum):
     """统一错误信封的错误码（第 15.5.1 章）。"""
 

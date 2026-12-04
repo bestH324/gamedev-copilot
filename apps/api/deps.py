@@ -1,5 +1,6 @@
-"""API 依赖：路由只拿到 StateStore / Retriever 入口，测试可整体替换。"""
+"""API 依赖：路由只拿到 StateStore / Retriever / ArtifactStore 入口，测试可整体替换。"""
 
+from core.artifacts import LocalArtifactStore
 from core.indexer import DbCodeIndexer
 from core.retrieval import Retriever
 from core.statestore import StateStore
@@ -8,6 +9,10 @@ from shared.settings import get_settings
 
 def get_state_store() -> StateStore:
     return StateStore()
+
+
+def get_artifacts() -> LocalArtifactStore:
+    return LocalArtifactStore(get_settings().artifacts_dir)
 
 
 def get_retriever() -> Retriever:

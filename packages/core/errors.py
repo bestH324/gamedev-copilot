@@ -30,3 +30,11 @@ class RevisionConflict(Exception):
         self.expected = expected
         self.current = current
         self.trace_id = trace_id
+
+
+class ReviewInputError(Exception):
+    """任务还没有可评审的补丁，或补丁无法解析。"""
+
+
+class ReviewNotFound(Exception):
+    """任务还没有评审报告。"""

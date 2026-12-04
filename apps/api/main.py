@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from api.errors import install_error_handlers
-from api.routers import health, retrieve, tasks
+from api.routers import health, retrieve, reviews, tasks
 from core.db import dispose_engine
 from shared import __version__
 from shared.logging import setup_logging
@@ -46,6 +46,7 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(tasks.router)
     app.include_router(retrieve.router)
+    app.include_router(reviews.router)
     install_error_handlers(app)
 
     @app.get("/", include_in_schema=False)

@@ -71,8 +71,11 @@ def normalize_diff(text: str) -> str:
     return f"{cleaned}\n"
 
 
-def _parse_path(raw: str) -> str | None:
-    """解析 `a/foo.cs` / `b/foo.cs` / `/dev/null`，并挡住越界路径。"""
+def parse_patch_path(raw: str) -> str | None:
+    """解析 `a/foo.cs` / `b/foo.cs` / `/dev/null`，并挡住越界路径。
+
+    R1 解析 diff 也用它，保证评审看到的路径与补丁试应用时是同一套规则。
+    """
     value = raw.strip().split("\t", 1)[0].strip()
     if value == "/dev/null":
         return None
@@ -103,8 +106,8 @@ def summarize_diff(text: str) -> PatchStats:
         if index + 1 >= len(lines) or not lines[index + 1].startswith("+++ "):
             raise PatchError("--- 文件头后缺少 +++ 文件头")
 
-        old_path = _parse_path(line[4:])
-        new_path = _parse_path(lines[index + 1][4:])
+        old_path = parse_patch_path(line[4:])
+        new_path = parse_patch_path(lines[index + 1][4:])
         if old_path is None and new_path is None:
             raise PatchError("补丁不能同时把文件标记为 /dev/null")
         path = new_path or old_path

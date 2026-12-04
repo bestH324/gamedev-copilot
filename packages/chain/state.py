@@ -13,6 +13,9 @@ from core.codegen import (
     GenerationResult,
     NodeProduct,
 )
+from core.gate import GateResult
+from core.review import ReviewReport, ReviewScope
+from core.review_rules import RuleResult
 
 
 class NodeInputError(Exception):
@@ -37,6 +40,11 @@ class ChainState:
     generation: GenerationResult | None = None
     patch: str | None = None
     delivery: CodeDeliveryPackage | None = None
+    # 第七步：评审链路在同一个任务态上传递中间产物
+    review_scope: ReviewScope | None = None
+    rule_result: RuleResult | None = None
+    review: ReviewReport | None = None
+    gate: GateResult | None = None
     extras: dict[str, object] = field(default_factory=dict)
 
 
