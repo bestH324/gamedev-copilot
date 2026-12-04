@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from core.events import validate_event_payload
 from core.replay import EventView, TaskView, fold_events
-from core.statestore import AppendResult
+from core.statestore import AppendResult, ProjectView, TaskSummaryView
 from shared.enums import EventType
 
 TASK_ID = UUID("8c1d2a44-5e6f-4a0b-9d21-c3b7e8f0a412")
@@ -52,6 +52,53 @@ class FakeStateStore:
 
     async def events(self, task_id: UUID, *, after_rev: int = 0) -> list[EventView]:
         return [event for event in self.events_log if event.rev > after_rev]
+
+    async def list_projects(self) -> list[ProjectView]:
+        return [
+            ProjectView(
+                project_id=PROJECT_ID,
+                key="demo",
+                name="Demo 项目",
+                engine="unity",
+                engine_version="2022.3.45f1",
+                current_version=None,
+            )
+        ]
+
+    async def list_tasks(
+        self,
+        *,
+        project_id: UUID | None = None,
+        state: Any = None,
+        query: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[TaskSummaryView], int]:
+        view = await self.replay(TASK_ID)
+        if project_id is not None and view.project_id != project_id:
+            return [], 0
+        if state is not None and view.state != state:
+            return [], 0
+        if query:
+            needle = query.strip().lower()
+            haystack = (
+                f"{view.title} {view.trace_id} {view.task_id} {view.task_no}".lower()
+            )
+            if needle not in haystack:
+                return [], 0
+        item = TaskSummaryView(
+            task_id=view.task_id,
+            project_id=view.project_id,
+            task_no=view.task_no,
+            title=view.title,
+            level=view.level,
+            state=view.state,
+            rev=view.rev,
+            trace_id=view.trace_id,
+            created_at=view.created_at,
+            updated_at=view.created_at,
+        )
+        return [item][offset : offset + limit], 1
 
     async def append(
         self,

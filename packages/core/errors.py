@@ -62,3 +62,20 @@ class CommitHookError(Exception):
     def __init__(self, message: str, *, failed: list[str] | None = None) -> None:
         super().__init__(message)
         self.failed = failed or []
+
+
+class NodeNotFound(Exception):
+    """节点 id 不在 Demo 的 12 节点目录里。"""
+
+    def __init__(self, node: str) -> None:
+        super().__init__(f"未知节点：{node}")
+        self.node = node
+
+
+class NodeActionError(Exception):
+    """节点操作被状态机拒绝：执行中、已完成、上游未完成等。"""
+
+
+class PatchApplyError(Exception):
+    """补丁应用不到目标工作区：工作区有未提交改动，或补丁与基线不匹配。"""
+

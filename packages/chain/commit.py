@@ -34,7 +34,8 @@ from core.commit import (
     commit_patch,
 )
 from core.commit_message import CommitDraft, build_commit_draft
-from core.errors import CommitBlockedError, CommitInputError, ReviewInputError
+from core.delivery import DeliveryReport, build_delivery_report
+from core.errors import CommitBlockedError, CommitInputError, NodeActionError, ReviewInputError
 from core.events import ChainResultPromotedPayload
 from core.git_repo import (
     GitError,
@@ -42,6 +43,7 @@ from core.git_repo import (
     ensure_bare_repo,
     ensure_branch,
 )
+from core.nodeview import skipped_nodes, summarize_efficiency
 from core.patch import PatchError
 from core.pr import PullRequest, build_pull_request
 from core.review import ReviewError, build_scope, compute_review_hash
@@ -51,23 +53,26 @@ from shared.enums import EventType, GateVerdict, TaskState
 logger = logging.getLogger(__name__)
 
 COMMIT_CHAIN = "chain.commit"
-NODE_IDS = ("G1", "G3", "G4", "G6")
+NODE_IDS = ("G1", "G3", "G4", "G6", "G7")
 BRANCH_ARTIFACT = "branch.json"
 MESSAGE_ARTIFACT = "commit_message.json"
 COMMIT_ARTIFACT = "commit.json"
 PR_ARTIFACT = "pr.json"
 PR_MARKDOWN = "PR.md"
+DELIVERY_REPORT_ARTIFACT = "delivery_report.json"
 
 __all__ = [
     "BRANCH_ARTIFACT",
     "COMMIT_ARTIFACT",
     "COMMIT_CHAIN",
     "CommitRun",
+    "DELIVERY_REPORT_ARTIFACT",
     "MESSAGE_ARTIFACT",
     "PR_ARTIFACT",
     "PR_MARKDOWN",
     "load_branch_plan",
     "load_commit_result",
+    "load_delivery_report",
     "load_pull_request",
     "run_commit_chain",
 ]
@@ -82,6 +87,7 @@ class CommitRun:
     branch: str | None = None
     commit: CommitResult | None = None
     pr: PullRequest | None = None
+    delivery: DeliveryReport | None = None
     nodes: tuple[NodeRunRecord, ...] = ()
     skipped: bool = False
 
@@ -395,12 +401,92 @@ class G6PullRequest:
         )
 
 
+class G7Delivery:
+    node_id = "G7"
+    title = "结果交付与效能沉淀"
+
+    def __init__(self, artifacts: ArtifactStore) -> None:
+        self._artifacts = artifacts
+
+    async def run(self, state: ChainState) -> NodeProduct:
+        if (
+            state.branch_plan is None
+            or state.commit_draft is None
+            or state.commit is None
+            or state.pr is None
+            or state.review is None
+            or state.gate is None
+        ):
+            raise NodeInputError("G7 缺少分支/消息/提交/PR/评审/门禁结论")
+        efficiency = state.extras.get("efficiency")
+        if not isinstance(efficiency, dict):
+            raise NodeInputError("G7 缺少效能快照")
+        # 快照在 G7 执行前从事件算，节点数补上 G7 自己（其余口径不变）
+        efficiency = dict(efficiency)
+        efficiency["nodes_completed"] = int(efficiency.get("nodes_completed", 0) or 0) + 1
+
+        report = build_delivery_report(
+            task_id=state.task_id,
+            title=state.title,
+            requirement=state.requirement,
+            plan=state.branch_plan,
+            draft=state.commit_draft,
+            commit=state.commit,
+            pr=state.pr,
+            review=state.review,
+            gate=state.gate,
+            efficiency=efficiency,
+        )
+        state.delivery_report = report
+        reference = await self._artifacts.put_text(
+            state.task_id,
+            DELIVERY_REPORT_ARTIFACT,
+            report.model_dump_json(indent=2),
+            kind="application/json",
+            produced_by=self.node_id,
+        )
+        gate_verdict = str((report.quality.get("gate") or {}).get("verdict", "—"))
+        summary = (
+            f"交付报告 {report.report_id}：{report.changes.get('count', 0)} 个文件"
+            f"（+{report.changes.get('additions', 0)}/-{report.changes.get('deletions', 0)}），"
+            f"门禁 {gate_verdict}"
+        )
+        return NodeProduct(
+            node=self.node_id,
+            summary=summary,
+            artifacts=[reference],
+            evidence=[f"pr://{report.pr_id}", f"trace-id://{report.trace_id}"],
+            facts={
+                "report_id": report.report_id,
+                "pr_id": report.pr_id,
+                "branch": report.branch,
+                "commit_sha": report.commit_sha,
+                "trace_id": report.trace_id,
+                "efficiency": report.efficiency,
+            },
+            metrics={
+                "efficiency_tokens": int(report.efficiency.get("tokens_total", 0) or 0),
+                "delivery_files": int(report.changes.get("count", 0) or 0),
+            },
+            reuse_hint="同一提交的交付报告幂等；补丁或提交变化后重跑 G7",
+        )
+
+
 def _completed_nodes(events: list[Any]) -> set[str]:
     return {
         event.node_id
         for event in events
         if event.type == EventType.NODE_COMPLETED.value and event.node_id is not None
     }
+
+
+def _attempt_offsets(events: list[Any], node_ids: list[str]) -> dict[str, int]:
+    offsets: dict[str, int] = {}
+    for event in events:
+        if event.type != EventType.NODE_STARTED.value or event.node_id not in node_ids:
+            continue
+        offsets[event.node_id] = max(offsets.get(event.node_id, 0), event.attempt or 0)
+    return offsets
 
 
 def _has_commit_plan(events: list[Any]) -> bool:
@@ -447,6 +533,14 @@ async def load_pull_request(task_id: UUID, artifacts: ArtifactStore) -> PullRequ
     return await _load_json(task_id, artifacts, PR_ARTIFACT, PullRequest)
 
 
+async def load_delivery_report(
+    task_id: UUID, artifacts: ArtifactStore
+) -> DeliveryReport | None:
+    return await _load_json(
+        task_id, artifacts, DELIVERY_REPORT_ARTIFACT, DeliveryReport
+    )
+
+
 async def load_generation(
     task_id: UUID, artifacts: ArtifactStore
 ) -> GenerationResult | None:
@@ -474,24 +568,43 @@ async def _promote_chain_result(
     commit: CommitResult,
     pr: PullRequest,
 ) -> None:
-    """PR 已建 → 链路上浮事件；任务状态由回放规则转 DELIVERED（第 9.7.6 章）。"""
+    """PR 已建 → 链路上浮事件；任务状态由回放规则转 DELIVERED（第 9.7.6 章）。
+
+    同一提交的首次上浮用固定幂等键；若之后又重跑了 G4/G6/G7（新事件把状态
+    推回 RUNNING），需要补一条带 rev 的上浮事件，任务才会回到 DELIVERED。
+    """
+    payload = ChainResultPromotedPayload(
+        chain_id=COMMIT_CHAIN,
+        stage="delivered",
+        branch=commit.branch,
+        commit_sha=commit.commit_sha,
+        trace_id=commit.trace_id,
+        pr_id=pr.pr_id,
+        pr_ref=f"art://pkg/{task_id}/{PR_MARKDOWN}",
+    ).model_dump(mode="json")
+    base_key = (
+        f"{commit.trace_id}:{EventType.CHAIN_RESULT_PROMOTED.value}:{commit.commit_sha}"
+    )
+    result = await store.append(
+        task_id,
+        EventType.CHAIN_RESULT_PROMOTED,
+        payload,
+        actor="manager",
+        chain_id=COMMIT_CHAIN,
+        idempotency_key=base_key,
+    )
+    if result.created:
+        return
+    view = await store.replay(task_id)
+    if view.state is TaskState.DELIVERED:
+        return
     await store.append(
         task_id,
         EventType.CHAIN_RESULT_PROMOTED,
-        ChainResultPromotedPayload(
-            chain_id=COMMIT_CHAIN,
-            stage="delivered",
-            branch=commit.branch,
-            commit_sha=commit.commit_sha,
-            trace_id=commit.trace_id,
-            pr_id=pr.pr_id,
-            pr_ref=f"art://pkg/{task_id}/{PR_MARKDOWN}",
-        ).model_dump(mode="json"),
+        payload,
         actor="manager",
         chain_id=COMMIT_CHAIN,
-        idempotency_key=(
-            f"{commit.trace_id}:{EventType.CHAIN_RESULT_PROMOTED.value}:{commit.commit_sha}"
-        ),
+        idempotency_key=f"{base_key}:r{view.rev}",
     )
 
 
@@ -503,11 +616,26 @@ async def run_commit_chain(
     workspace: CommitWorkspace,
     options: CommitOptions | None = None,
     patch_text: str | None = None,
+    force_from: str | None = None,
 ) -> CommitRun:
-    """顺序执行 G1 → G3 → G4 → G6；返回提交、PR 与最终任务状态。"""
+    """顺序执行 G1 → G3 → G4 → G6；返回提交、PR 与最终任务状态。
+
+    `force_from` 用于界面重试：从该节点起重跑，上游产物复用已落盘的分支/消息/提交。
+    """
     options = options or CommitOptions()
+    if force_from is not None and force_from not in NODE_IDS:
+        raise NodeActionError(f"节点 {force_from} 不在 C-Commit 链路（G1/G3/G4/G6）里")
     view = await store.replay(task_id)
     events = await store.events(task_id)
+
+    blocked_by_skip = skipped_nodes(events, list(NODE_IDS))
+    if force_from is not None:
+        blocked_by_skip.discard(force_from)
+    if blocked_by_skip:
+        raise NodeActionError(
+            f"节点 {'、'.join(sorted(blocked_by_skip))} 已被跳过；"
+            "提交链路需要它，先重试该节点"
+        )
 
     report, gate = await load_review_result(task_id, artifacts)
     if report is None or gate is None:
@@ -546,11 +674,21 @@ async def run_commit_chain(
     saved_draft = await _load_json(task_id, artifacts, MESSAGE_ARTIFACT, CommitDraft)
     saved_commit = await load_commit_result(task_id, artifacts)
     saved_pr = await load_pull_request(task_id, artifacts)
+    saved_report = await load_delivery_report(task_id, artifacts)
     completed = _completed_nodes(events)
 
     plan_ok = "G1" in completed and _fresh(saved_plan, patch_hash)
     draft_ok = "G3" in completed and _fresh(saved_draft, patch_hash)
     commit_ok = "G4" in completed and _fresh(saved_commit, patch_hash)
+    force_index = NODE_IDS.index(force_from) if force_from is not None else None
+    if force_index is not None:
+        # 重试点及下游全部失效，上游复用
+        if force_index <= 0:
+            plan_ok = False
+        if force_index <= 1:
+            draft_ok = False
+        if force_index <= 2:
+            commit_ok = False
     # 上游失效就把下游一起判为失效：分支/消息/提交是严格串行的，不能拿旧基线
     # 的提交去配新分支，也不能只重画 PR 却换掉 base_sha。
     if not plan_ok:
@@ -563,9 +701,19 @@ async def run_commit_chain(
         and saved_commit is not None
         and saved_pr is not None
         and saved_pr.head_sha == saved_commit.commit_sha
+        and (force_index is None or force_index <= 2)
+    )
+    report_ok = (
+        "G7" in completed
+        and pr_ok
+        and saved_report is not None
+        and saved_commit is not None
+        and saved_report.commit_sha == saved_commit.commit_sha
+        and saved_report.patch_hash == patch_hash
+        and (force_index is None or force_index <= 4)
     )
 
-    if plan_ok and draft_ok and commit_ok and pr_ok:
+    if plan_ok and draft_ok and commit_ok and pr_ok and report_ok:
         assert saved_plan is not None and saved_commit is not None and saved_pr is not None
         await _promote_chain_result(task_id, store, saved_commit, saved_pr)
         final_view = await store.replay(task_id)
@@ -577,6 +725,7 @@ async def run_commit_chain(
             branch=saved_plan.branch,
             commit=saved_commit,
             pr=saved_pr,
+            delivery=saved_report,
             skipped=True,
         )
 
@@ -599,6 +748,8 @@ async def run_commit_chain(
         state.commit_draft = saved_draft
     if commit_ok:
         state.commit = saved_commit
+    if pr_ok:
+        state.pr = saved_pr
 
     pending: list[CodegenNode] = []
     if not plan_ok:
@@ -619,11 +770,28 @@ async def run_commit_chain(
             chain_id=COMMIT_CHAIN,
         )
 
-    records = await NodeExecutor(store, chain_id=COMMIT_CHAIN).run(
-        task_id, pending, state
-    )
+    records = await NodeExecutor(
+        store,
+        chain_id=COMMIT_CHAIN,
+        attempt_offsets=_attempt_offsets(events, [node.node_id for node in pending]),
+    ).run(task_id, pending, state)
     if state.commit is None or state.pr is None:
         raise CommitInputError("提交链路未产出提交或 PR，请检查节点事件")
+
+    # G7 的效能快照需要包含 G4/G6 的耗时，所以单独一轮执行：
+    # 先读最新事件算快照，再让 G7 落 delivery_report.json。
+    if not report_ok:
+        current_events = await store.events(task_id)
+        state.extras["efficiency"] = summarize_efficiency(current_events).model_dump()
+        records.extend(
+            await NodeExecutor(
+                store,
+                chain_id=COMMIT_CHAIN,
+                attempt_offsets=_attempt_offsets(current_events, ["G7"]),
+            ).run(task_id, [G7Delivery(artifacts)], state)
+        )
+    if state.delivery_report is None:
+        raise CommitInputError("提交链路未产出交付报告，请检查 G7 事件")
     await _promote_chain_result(task_id, store, state.commit, state.pr)
 
     final_view = await store.replay(task_id)
@@ -635,6 +803,7 @@ async def run_commit_chain(
         branch=state.branch_plan.branch if state.branch_plan else None,
         commit=state.commit,
         pr=state.pr,
+        delivery=state.delivery_report,
         nodes=tuple(records),
         skipped=False,
     )

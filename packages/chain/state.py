@@ -16,6 +16,7 @@ from core.codegen import (
 )
 from core.commit import CommitResult
 from core.commit_message import CommitDraft
+from core.delivery import DeliveryReport
 from core.gate import GateResult
 from core.pr import PullRequest
 from core.review import ReviewReport, ReviewScope
@@ -54,6 +55,7 @@ class ChainState:
     commit_draft: CommitDraft | None = None
     commit: CommitResult | None = None
     pr: PullRequest | None = None
+    delivery_report: DeliveryReport | None = None
     extras: dict[str, object] = field(default_factory=dict)
 
 

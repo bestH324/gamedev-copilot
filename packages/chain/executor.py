@@ -8,6 +8,7 @@
 """
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any
@@ -63,12 +64,15 @@ class NodeExecutor:
         *,
         chain_id: str,
         max_attempts: int = 2,
+        attempt_offsets: Mapping[str, int] | None = None,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts 至少为 1")
         self._store = store
         self._chain_id = chain_id
         self._max_attempts = max_attempts
+        # 重试时从历史 attempt 继续编号；首跑为空，attempt 从 1 开始
+        self._attempt_offsets = dict(attempt_offsets or {})
 
     async def run(
         self,
@@ -87,13 +91,15 @@ class NodeExecutor:
         node: CodegenNode,
         state: ChainState,
     ) -> NodeRunRecord:
+        offset = self._attempt_offsets.get(node.node_id, 0)
         for attempt in range(1, self._max_attempts + 1):
+            attempt_no = offset + attempt
             await self._append(
                 task_id,
                 EventType.NODE_STARTED,
                 NodeStartedPayload(node=node.node_id, title=node.title).model_dump(mode="json"),
                 node.node_id,
-                attempt,
+                attempt_no,
             )
             started_at = perf_counter()
             try:
@@ -115,22 +121,26 @@ class NodeExecutor:
                         retryable=attempt < self._max_attempts,
                     ).model_dump(mode="json"),
                     node.node_id,
-                    attempt,
+                    attempt_no,
                 )
                 if attempt >= self._max_attempts:
                     raise NodeExecutionError(
-                        task_id, node.node_id, attempt, message, cause=exc
+                        task_id, node.node_id, attempt_no, message, cause=exc
                     ) from exc
                 logger.warning(
                     "node %s attempt %d failed (%s), retrying",
                     node.node_id,
-                    attempt,
+                    attempt_no,
                     message,
                 )
                 continue
 
             duration_ms = int((perf_counter() - started_at) * 1000)
-            metrics = {**product.metrics, "duration_ms": duration_ms, "attempts": attempt}
+            metrics = {
+                **product.metrics,
+                "duration_ms": duration_ms,
+                "attempts": attempt_no,
+            }
             completed = await self._append(
                 task_id,
                 EventType.NODE_COMPLETED,
@@ -145,13 +155,13 @@ class NodeExecutor:
                     reuse_hint=product.reuse_hint,
                 ).model_dump(mode="json"),
                 node.node_id,
-                attempt,
+                attempt_no,
             )
             return NodeRunRecord(
                 node_id=node.node_id,
                 title=node.title,
                 status=product.status.value,
-                attempts=attempt,
+                attempts=attempt_no,
                 rev=completed.rev,
                 summary=product.summary,
                 duration_ms=duration_ms,

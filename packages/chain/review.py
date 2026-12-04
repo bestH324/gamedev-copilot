@@ -18,8 +18,9 @@ from chain.patches import read_task_patch
 from chain.state import ChainState, CodegenNode, NodeInputError
 from core.artifacts import ArtifactStore
 from core.codegen import NodeProduct
-from core.errors import ReviewInputError
+from core.errors import NodeActionError, ReviewInputError
 from core.gate import GateResult, evaluate_gate
+from core.nodeview import skipped_nodes
 from core.review import (
     ReviewError,
     ReviewReport,
@@ -58,6 +59,15 @@ def _completed_nodes(events: list[Any]) -> set[str]:
         for event in events
         if event.type == EventType.NODE_COMPLETED.value and event.node_id is not None
     }
+
+
+def _attempt_offsets(events: list[Any], node_ids: list[str]) -> dict[str, int]:
+    offsets: dict[str, int] = {}
+    for event in events:
+        if event.type != EventType.NODE_STARTED.value or event.node_id not in node_ids:
+            continue
+        offsets[event.node_id] = max(offsets.get(event.node_id, 0), event.attempt or 0)
+    return offsets
 
 
 def _latest_fact_hash(events: list[Any], node_id: str) -> str | None:
@@ -363,15 +373,28 @@ async def run_review_chain(
     patch_text: str | None = None,
     warning_threshold: int = DEFAULT_WARNING_THRESHOLD,
     run_gate: bool = True,
+    force_from: str | None = None,
 ) -> ReviewRun:
     """顺序执行 R1/R2/R6（+ G2）。
 
     `patch_text` 用于重新评审/测试注入；不传时读 N6 的 `patch.diff`。
     幂等：同一 `review_hash` 已经评审且门禁也在时直接返回，不重复写事件；
     补丁变化后 hash 不同，会重新评审（这是门禁 hash 匹配的前提）。
+    `force_from` 用于界面重试：从该节点起重跑，R2/R6 的输入由补丁确定性重算。
     """
+    if force_from is not None and force_from not in NODE_IDS:
+        raise NodeActionError(f"节点 {force_from} 不在 C-Review 链路（R1/R2/R6/G2）里")
     view = await store.replay(task_id)
     events = await store.events(task_id)
+
+    blocked_by_skip = skipped_nodes(events, list(NODE_IDS))
+    if force_from is not None:
+        blocked_by_skip.discard(force_from)
+    if blocked_by_skip:
+        raise NodeActionError(
+            f"节点 {'、'.join(sorted(blocked_by_skip))} 已被跳过；"
+            "先重试该节点再继续评审"
+        )
 
     if patch_text is None:
         patch, patch_ref = await read_task_patch(task_id, events, artifacts)
@@ -382,8 +405,10 @@ async def run_review_chain(
     except ReviewError as exc:
         raise ReviewInputError(f"待评审补丁无法解析：{exc}") from exc
 
-    review_done = _has_review(events, review_hash)
-    gate_done = _has_gate(events, review_hash) if run_gate else True
+    force_review = force_from in {"R1", "R2", "R6"}
+    force_gate = force_from is not None
+    review_done = _has_review(events, review_hash) and not force_review
+    gate_done = (_has_gate(events, review_hash) if run_gate else True) and not force_gate
 
     if review_done and gate_done:
         report = await _load_report(task_id, artifacts)
@@ -422,13 +447,27 @@ async def run_review_chain(
                 actor="manager",
                 chain_id=REVIEW_CHAIN,
             )
-        nodes: list[CodegenNode] = [
-            R1Preprocess(artifacts),
-            R2Rules(artifacts),
-            R6Report(artifacts, warning_threshold=warning_threshold),
-        ]
+        all_nodes: dict[str, CodegenNode] = {
+            "R1": R1Preprocess(artifacts),
+            "R2": R2Rules(artifacts),
+            "R6": R6Report(artifacts, warning_threshold=warning_threshold),
+        }
+        if force_from == "R2":
+            state.review_scope = build_scope(patch)
+            planned = ["R2", "R6"]
+        elif force_from == "R6":
+            state.review_scope = build_scope(patch)
+            state.rule_result = run_rules(state.review_scope)
+            planned = ["R6"]
+        else:
+            planned = ["R1", "R2", "R6"]
+        nodes = [all_nodes[node_id] for node_id in planned]
         records.extend(
-            await NodeExecutor(store, chain_id=REVIEW_CHAIN).run(task_id, nodes, state)
+            await NodeExecutor(
+                store,
+                chain_id=REVIEW_CHAIN,
+                attempt_offsets=_attempt_offsets(events, planned),
+            ).run(task_id, nodes, state)
         )
     else:
         # R1/R2/R6 已完成，只需重新读报告跑门禁
@@ -441,9 +480,11 @@ async def run_review_chain(
 
     if run_gate and not gate_done:
         records.extend(
-            await NodeExecutor(store, chain_id=COMMIT_CHAIN).run(
-                task_id, [G2Gate(artifacts)], state
-            )
+            await NodeExecutor(
+                store,
+                chain_id=COMMIT_CHAIN,
+                attempt_offsets=_attempt_offsets(events, ["G2"]),
+            ).run(task_id, [G2Gate(artifacts)], state)
         )
 
     final_view = await store.replay(task_id)

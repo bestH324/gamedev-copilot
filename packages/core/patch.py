@@ -13,6 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from core.errors import PatchApplyError
+from core.git_repo import GitError, run_git
+
 PatchStatus = Literal["added", "modified", "deleted"]
 
 
@@ -37,6 +40,93 @@ class PatchStats:
     @property
     def paths(self) -> tuple[str, ...]:
         return tuple(item.path for item in self.files)
+
+
+@dataclass(frozen=True)
+class ApplyOutcome:
+    """补丁应用到工作区的结果；`already_applied` 用于界面显示"已应用"。"""
+
+    applied: bool
+    already_applied: bool
+    files: tuple[str, ...]
+
+
+def apply_patch_to_worktree(repo: Path, patch_text: str) -> ApplyOutcome:
+    """把补丁应用到目标仓库工作区（Demo 只对 data/demo-repo 用，第 16.3 章）。
+
+    顺序：先试正向 `--check`，再试反向 `--check`。
+
+    - 正向通过且工作区干净 → 真正 apply，返回 `applied=True`；
+    - 反向通过 → 补丁已经应用过，返回 `already_applied=True`（重复点不报错）；
+    - 两者都不通过且工作区脏 → 提示先还原；否则报"补丁应用不上"。
+
+    这里**不带** `core.autocrlf=false`：提交链路写裸仓库对象时需要固定 LF，
+    而应用到工作区必须尊重目标仓库自己的换行配置（Demo 仓库工作区是 CRLF）。
+    """
+    repo = repo.resolve()
+    if not (repo / ".git").exists():
+        raise PatchApplyError(f"{repo} 不是 git 仓库，无法应用补丁")
+
+    try:
+        stats = summarize_diff(patch_text)
+        with tempfile.TemporaryDirectory(prefix="gdc-apply-") as raw:
+            patch_path = Path(raw) / "patch.diff"
+            patch_path.write_text(patch_text, encoding="utf-8", newline="")
+            check = run_git(
+                ["apply", "--check", "--whitespace=nowarn", str(patch_path)],
+                cwd=repo,
+                check=False,
+            )
+            if check.returncode != 0:
+                reverse = run_git(
+                    [
+                        "apply",
+                        "--reverse",
+                        "--check",
+                        "--whitespace=nowarn",
+                        str(patch_path),
+                    ],
+                    cwd=repo,
+                    check=False,
+                )
+                if reverse.returncode == 0:
+                    return ApplyOutcome(
+                        applied=False,
+                        already_applied=True,
+                        files=stats.paths,
+                    )
+                detail = check.stderr.strip() or check.stdout.strip() or "未知错误"
+                if _worktree_dirty(repo):
+                    raise PatchApplyError(
+                        "目标仓库工作区有未提交改动，且补丁与当前内容不匹配，先还原再应用"
+                    )
+                raise PatchApplyError(f"补丁应用不上：{detail}")
+
+            if _worktree_dirty(repo):
+                raise PatchApplyError("目标仓库工作区有未提交改动，先还原再应用补丁")
+
+            applied = run_git(
+                ["apply", "--whitespace=nowarn", str(patch_path)],
+                cwd=repo,
+                check=False,
+            )
+            if applied.returncode != 0:
+                detail = applied.stderr.strip() or applied.stdout.strip() or "未知错误"
+                raise PatchApplyError(f"应用补丁失败：{detail}")
+    except GitError as exc:
+        raise PatchApplyError(str(exc)) from exc
+
+    return ApplyOutcome(applied=True, already_applied=False, files=stats.paths)
+
+
+def _worktree_dirty(repo: Path) -> bool:
+    try:
+        status = run_git(["status", "--porcelain"], cwd=repo, check=False)
+    except GitError as exc:
+        raise PatchApplyError(str(exc)) from exc
+    if status.returncode != 0:
+        raise PatchApplyError(f"读取工作区状态失败：{status.stderr.strip()}")
+    return bool(status.stdout.strip())
 
 
 def make_unified_diff(path: str, before: str, after: str) -> str:

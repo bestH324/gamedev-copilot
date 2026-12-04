@@ -17,6 +17,9 @@ from core.errors import (
     CommitHookError,
     CommitInputError,
     CommitNotFound,
+    NodeActionError,
+    NodeNotFound,
+    PatchApplyError,
     ProjectNotFound,
     ReviewInputError,
     ReviewNotFound,
@@ -121,6 +124,24 @@ def install_error_handlers(app: FastAPI) -> None:
             status_code=422,
             details={"failed_hooks": exc.failed},
         )
+
+    @app.exception_handler(NodeNotFound)
+    async def _node_not_found(_: Request, exc: NodeNotFound) -> JSONResponse:
+        return error_response(
+            ErrorCode.NOT_FOUND,
+            str(exc),
+            status_code=404,
+            details={"node": exc.node},
+        )
+
+    @app.exception_handler(NodeActionError)
+    async def _node_action_error(_: Request, exc: NodeActionError) -> JSONResponse:
+        # 重试/跳过被状态机拒绝：不是 500，客户端应刷新后换一个动作
+        return error_response(ErrorCode.STATE_CONFLICT, str(exc), status_code=409)
+
+    @app.exception_handler(PatchApplyError)
+    async def _patch_apply_error(_: Request, exc: PatchApplyError) -> JSONResponse:
+        return error_response(ErrorCode.STATE_CONFLICT, str(exc), status_code=409)
 
     @app.exception_handler(NodeExecutionError)
     async def _node_execution_error(_: Request, exc: NodeExecutionError) -> JSONResponse:

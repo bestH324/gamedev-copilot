@@ -28,8 +28,10 @@ from core.codegen import (
     StructuredInstruction,
 )
 from core.demo_project import DEMO_FILES, DEMO_SKILL_BUGGY, DEMO_SKILL_PATH
+from core.errors import NodeActionError
 from core.indexer import IndexUnavailable
 from core.model_client import ModelClient, ModelRequest, ModelResponse, parse_json_object
+from core.nodeview import skipped_nodes
 from core.patch import PatchStats, check_patch_applies, normalize_diff, summarize_diff
 from core.replay import EventView
 from core.retrieval import Retriever
@@ -57,6 +59,8 @@ class ChainRun:
     nodes: tuple[NodeRunRecord, ...]
     patch_ref: str | None
     skipped: bool = False
+    # 链路因人工"跳过"停在哪个节点；没有跳过时为 None
+    stopped_at: str | None = None
 
 
 def _estimate_tokens(text: str) -> int:
@@ -457,6 +461,95 @@ def _find_patch_ref(events: list[EventView]) -> str | None:
     return None
 
 
+def _skipped_nodes(events: list[EventView], node_ids: list[str]) -> set[str]:
+    return skipped_nodes(events, node_ids)
+
+
+def _attempt_offsets(events: list[EventView], node_ids: list[str]) -> dict[str, int]:
+    """重试编号从历史最大 attempt 继续，时间线上能看到 `×2`。"""
+    offsets: dict[str, int] = {}
+    for event in events:
+        if event.type != EventType.NODE_STARTED.value or event.node_id not in node_ids:
+            continue
+        offsets[event.node_id] = max(offsets.get(event.node_id, 0), event.attempt or 0)
+    return offsets
+
+
+async def _load_context(
+    task_id: UUID,
+    artifacts: ArtifactStore,
+) -> ContextBundle | None:
+    try:
+        text = await artifacts.read_text(task_id, "context.json")
+    except FileNotFoundError:
+        return None
+    try:
+        return ContextBundle.model_validate_json(text)
+    except ValueError:
+        return None
+
+
+async def _load_generation(
+    task_id: UUID,
+    artifacts: ArtifactStore,
+) -> GenerationResult | None:
+    try:
+        text = await artifacts.read_text(task_id, "generation.json")
+    except FileNotFoundError:
+        return None
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    payload = document.get("result") if isinstance(document, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        return GenerationResult.model_validate(payload)
+    except ValueError:
+        return None
+
+
+async def _load_patch(task_id: UUID, artifacts: ArtifactStore) -> str | None:
+    try:
+        return await artifacts.read_text(task_id, PATCH_ARTIFACT)
+    except FileNotFoundError:
+        return None
+
+
+async def _hydrate_state(
+    state: ChainState,
+    *,
+    completed: set[str],
+    pending: list[str],
+    artifacts: ArtifactStore,
+) -> None:
+    """重跑中间节点时，把上游已完成节点的产物读回内存态。"""
+    if "N2" in pending and "N1" in completed and state.context is None:
+        context = await _load_context(state.task_id, artifacts)
+        if context is None:
+            raise NodeActionError(
+                "N1 已完成但 context.json 缺失，请先重试 N1 重建上下文"
+            )
+        state.context = context
+
+    if "N6" in pending and "N2" in completed:
+        if state.generation is None:
+            generation = await _load_generation(state.task_id, artifacts)
+            if generation is None:
+                raise NodeActionError(
+                    "N2 已完成但 generation.json 缺失，请先重试 N2 重新生成"
+                )
+            state.generation = generation
+        if state.patch is None:
+            patch = await _load_patch(state.task_id, artifacts)
+            if patch is None:
+                raise NodeActionError(
+                    "N2 已完成但 patch.diff 缺失，请先重试 N2 重新生成"
+                )
+            state.patch = patch
+
+
 async def run_codegen_chain(
     task_id: UUID,
     *,
@@ -464,12 +557,16 @@ async def run_codegen_chain(
     model: ModelClient,
     artifacts: ArtifactStore,
     retriever: Retriever | None = None,
+    force_from: str | None = None,
 ) -> ChainRun:
     """顺序执行 N1/N2/N6。
 
     第六步起 N1 可注入真实检索；`retriever=None` 时回退第四步的写死上下文，
     单元测试与离线兜底都走这条路径。
-    幂等保护：三个节点都已 NodeCompleted 时直接返回，不重复写事件。
+
+    - 幂等：三个节点都已完成时直接返回，不重复写事件；
+    - `force_from`：从该节点起重跑（重试节点），上游必须已完成，产物从磁盘读回；
+    - 人工跳过：链路停在第一个被跳过的节点，下游不执行（降级），返回 `stopped_at`。
     失败重试由 NodeExecutor 负责；这里只负责规划事件与最终视图。
     """
     nodes: list[CodegenNode] = [
@@ -478,11 +575,35 @@ async def run_codegen_chain(
         N6Deliver(artifacts),
     ]
     node_ids = [node.node_id for node in nodes]
+    if force_from is not None and force_from not in node_ids:
+        raise NodeActionError(f"节点 {force_from} 不在 C-Code 链路（N1/N2/N6）里")
 
     view = await store.replay(task_id)
     events = await store.events(task_id)
+    completed = _completed_nodes(events)
+    skipped = _skipped_nodes(events, node_ids)
+    order = {node_id: index for index, node_id in enumerate(node_ids)}
 
-    if set(node_ids) <= _completed_nodes(events):
+    stopped_at: str | None = None
+    if force_from is None:
+        pending: list[str] = []
+        for node_id in node_ids:
+            if node_id in skipped:
+                stopped_at = node_id
+                break
+            if node_id not in completed:
+                pending.append(node_id)
+        start = order[pending[0]] if pending else len(node_ids)
+    else:
+        start = order[force_from]
+        missing = [node_id for node_id in node_ids[:start] if node_id not in completed]
+        if missing:
+            raise NodeActionError(
+                f"上游节点 {'、'.join(missing)} 尚未完成，请先重试上游节点"
+            )
+        pending = node_ids[start:]
+
+    if not pending:
         return ChainRun(
             task_id=task_id,
             trace_id=view.trace_id,
@@ -490,6 +611,7 @@ async def run_codegen_chain(
             nodes=(),
             patch_ref=_find_patch_ref(events),
             skipped=True,
+            stopped_at=stopped_at,
         )
 
     if not _has_codegen_plan(events):
@@ -509,12 +631,22 @@ async def run_codegen_chain(
         requirement=view.requirement,
         project_id=view.project_id,
     )
-    records = await NodeExecutor(store, chain_id=CODEGEN_CHAIN).run(task_id, nodes, state)
+    await _hydrate_state(
+        state, completed=completed, pending=pending, artifacts=artifacts
+    )
+
+    pending_set = set(pending)
+    run_nodes = [node for node in nodes if node.node_id in pending_set]
+    offsets = _attempt_offsets(events, pending)
+    records = await NodeExecutor(
+        store, chain_id=CODEGEN_CHAIN, attempt_offsets=offsets
+    ).run(task_id, run_nodes, state)
     final_view = await store.replay(task_id)
     return ChainRun(
         task_id=task_id,
         trace_id=view.trace_id,
         state=final_view.state,
         nodes=tuple(records),
-        patch_ref=state.delivery.patch.ref if state.delivery else None,
+        patch_ref=state.delivery.patch.ref if state.delivery else _find_patch_ref(events),
+        stopped_at=stopped_at,
     )

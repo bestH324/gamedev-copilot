@@ -11,6 +11,7 @@ from chain.codegen import run_codegen_chain
 from chain.commit import (
     BRANCH_ARTIFACT,
     COMMIT_ARTIFACT,
+    DELIVERY_REPORT_ARTIFACT,
     MESSAGE_ARTIFACT,
     PR_ARTIFACT,
     PR_MARKDOWN,
@@ -60,10 +61,11 @@ async def test_commit_chain_delivers_branch_commit_and_pr(tmp_path: Path) -> Non
     )
 
     assert result.skipped is False
-    assert [record.node_id for record in result.nodes] == ["G1", "G3", "G4", "G6"]
+    assert [record.node_id for record in result.nodes] == ["G1", "G3", "G4", "G6", "G7"]
     assert result.state is TaskState.DELIVERED
     assert result.commit is not None
     assert result.pr is not None
+    assert result.delivery is not None
     assert result.branch == result.commit.branch
     assert branch_sha(workspace.bare_repo, result.branch) == result.commit.commit_sha
     assert log_subjects(workspace.bare_repo, grep=TRACE_ID)
@@ -74,6 +76,7 @@ async def test_commit_chain_delivers_branch_commit_and_pr(tmp_path: Path) -> Non
         COMMIT_ARTIFACT,
         PR_ARTIFACT,
         PR_MARKDOWN,
+        DELIVERY_REPORT_ARTIFACT,
     ):
         assert artifacts.path_for(TASK_ID, name).exists(), name
 

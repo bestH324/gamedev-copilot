@@ -17,7 +17,8 @@
 | 6 | 检索与上下文装配：tree-sitter 索引 + 符号/关键词两路 + RRF + P0–P3 预算裁剪 | ✅ |
 | 7 | 评审与门禁：R1 解析 diff + R2 三条规则 + R6 报告 + G2 增量静态检查与 hash 匹配 | ✅ |
 | 8 | 提交与 PR：G1 分支 + G3 提交消息 + G4 临时索引提交 + G6 九段式 `PR.md` + TraceID 三处注入 | ✅ |
-| 9–11 | 界面 / 指标与归因 / 一键演示 | ⬜ |
+| 9 | 界面：三栏工作台 + 12 节点时间线 + 节点详情四 Tab + 重试/跳过/应用补丁 + 交付页 + G7 交付报告 | ✅ |
+| 10–11 | 指标与归因 / 一键演示 | ⬜ |
 
 ## 目录结构
 
@@ -25,15 +26,18 @@
 gdc/
 ├─ apps/
 │  ├─ api/               FastAPI 入口、路由（api.main:app）
-│  └─ cli/               `gdc` 命令行（cli.main:main）
+│  ├─ cli/               `gdc` 命令行（cli.main:main）
+│  └─ web/               单页工作台：index.html / app.js / style.css（/ui/）
 ├─ packages/
 │  ├─ shared/            配置、日志、枚举（enums.py 是枚举单一来源）
 │  ├─ core/              DB 模型、StateStore、ModelClient / ArtifactStore、diff 工具
 │  │                     code_parser.py（tree-sitter C#）、indexer.py、retrieval.py
 │  │                     review.py / review_rules.py（R1/R2）、gate.py（G2）
 │  │                     branch.py / commit_message.py / commit.py / pr.py / git_repo.py
+│  │                     nodeview.py（工作台读模型）、delivery.py（G7 交付报告）
 │  └─ chain/             C-Code：N1/N2/N6；C-Review：R1/R2/R6 + G2 门禁
-│                         C-Commit：G1/G3/G4/G6（分支 / 消息 / 提交 / PR）
+│                         C-Commit：G1/G3/G4/G6/G7（分支 / 消息 / 提交 / PR / 交付）
+│                         ops.py（界面重试与跳过）
 ├─ migrations/           Alembic；versions/ 下有表结构迁移
 ├─ scripts/seed.py       种子：demo 项目 + data/demo-repo + 代码索引
 ├─ scripts/dev_openai_stub.py  本地 OpenAI 兼容网关（仅离线联调）
@@ -88,6 +92,9 @@ python -m uvicorn api.main:app --reload \
 
 # 6. 验证
 curl http://127.0.0.1:8080/health
+
+# 7. 打开工作台
+# 浏览器访问 http://127.0.0.1:8080/ui/
 ```
 
 > `--loop` 是 Windows 兼容项：默认的 ProactorEventLoop 不支持 psycopg 异步，
@@ -532,7 +539,9 @@ gdc commit run ──► G1 分支（裸仓库 + 命名校验 + 基线 sha）
                     │
                     ├─► G4 临时索引提交（H1–H9 钩子）
                     │
-                    └─► G6 PR.md（九段式）+ pr.json
+                    ├─► G6 PR.md（九段式）+ pr.json
+                    │
+                    └─► G7 delivery_report.json（交付报告 + 效能快照）
                               │
                    ChainResultPromoted（stage=delivered）→ 任务 DELIVERED
 ```
@@ -556,6 +565,8 @@ gdc commit run <task_id>
     提交 71bf308 到 fix/0.1.0/TASK-438329CD-skill-cooldown，1 个文件（+2/-1），钩子 pass 5 / skipped 4
 ✓ G6 PR 描述生成  1ms  attempt=1
     PR pr_17379931a67d：九段描述，head 71bf308，回滚 git revert 71bf3088...
+✓ G7 结果交付与效能沉淀  1ms  attempt=1
+    交付报告 dr_...：1 个文件（+2/-1），门禁 pass
 状态    DELIVERED
 分支    fix/0.1.0/TASK-438329CD-skill-cooldown
 提交    71bf3088ebdc6e1119248f46cf2e1ede8889356e（base c166fdb）
@@ -693,7 +704,7 @@ git --git-dir=data/demo-repo.git show <sha>:Assets/Scripts/Battle/Skill.cs
 | 评审后补丁变了 | hash 不匹配 → 409「请重新执行 gdc review run」 |
 | 钩子 failed | 不产生提交，分支停在基线，返回 422 / 退出码 1，任务 `FAILED`（可重试） |
 | 同一补丁重复提交 | `commit.json` 的 `patch_hash` 一致 → 跳过，不重复写事件 |
-| 补充/返工后补丁变化 | 旧产物失效，重跑 G1/G3/G4/G6；分支用 `update-ref` 前进 |
+| 补充/返工后补丁变化 | 旧产物失效，重跑 G1/G3/G4/G6/G7；分支用 `update-ref` 前进 |
 
 ### `POST/GET /v1/tasks/{id}/commit` 与 `GET .../pr`
 
@@ -703,7 +714,7 @@ curl http://127.0.0.1:8080/v1/tasks/<task_id>/commit
 curl http://127.0.0.1:8080/v1/tasks/<task_id>/pr     # 返回 PR.md 原文
 ```
 
-- POST 跑 G1/G3/G4/G6，返回 `state`（`DELIVERED`）、`branch`、`commit`、`pr`；
+- POST 跑 G1/G3/G4/G6/G7，返回 `state`（`DELIVERED`）、`branch`、`commit`、`pr`；
 - GET `/commit` 只读 `commit.json` / `pr.json`，界面轮询不会触发提交；
 - GET `/pr` 直接返回 Markdown 文本，方便页面展示与复制。
 
@@ -716,7 +727,7 @@ curl http://127.0.0.1:8080/v1/tasks/<task_id>/pr     # 返回 PR.md 原文
 | `packages/core/commit.py` | H1–H9 钩子、提交编排、`CommitResult` |
 | `packages/core/git_repo.py` | 裸仓库准备、`read-tree/apply --cached/commit-tree/update-ref`、日志查询 |
 | `packages/core/pr.py` | 九段式 PR、回滚命令、幂等键 |
-| `packages/chain/commit.py` | G1/G3/G4/G6 节点与 `run_commit_chain`（按补丁 hash 幂等/续跑） |
+| `packages/chain/commit.py` | G1/G3/G4/G6/G7 节点与 `run_commit_chain`（按补丁 hash 幂等/续跑） |
 | `packages/chain/patches.py` | 评审与提交共用的 patch 读取口径 |
 | `apps/api/routers/commits.py` | `POST/GET /v1/tasks/{id}/commit`、`GET .../pr` |
 
@@ -726,19 +737,129 @@ gdc commit run ──► PlanGenerated(chain.commit)
                    ├─ NodeStarted:G3 → NodeCompleted:G3（消息 + Trace-ID）
                    ├─ NodeStarted:G4 → NodeCompleted:G4（commit sha + 钩子）
                    ├─ NodeStarted:G6 → NodeCompleted:G6（PR + 九段）
+                   ├─ NodeStarted:G7 → NodeCompleted:G7（交付报告 + 效能快照）
                    └─ ChainResultPromoted（stage=delivered）→ 任务 DELIVERED
 ```
 
+## 界面（第九步）
+
+目标：不开命令行，5 分钟内从头点到尾。前端是**单页无构建**（第 16.1 章：
+React + 画布 + Monaco → 单页 + 节点列表 + `<pre>`），FastAPI 直接托管
+`apps/web/`，地址：
+
+```
+http://127.0.0.1:8080/ui/
+```
+
+### 三栏骨架
+
+| 区域 | 内容 | 数据来源 |
+|---|---|---|
+| 左栏 | 新建任务、搜索（标题 / TraceID / 任务号）、状态筛选、最近 50 条 | `GET /v1/tasks` |
+| 中栏 | 任务头（标题/级别/状态/TraceID/rev）+ 12 节点时间线 + 交付页 | `GET /v1/tasks/{id}`、`.../nodes`、`.../delivery` |
+| 右栏 | 节点详情：概览 / 输入 / 输出 / 日志 + 底部操作 | `GET /v1/tasks/{id}/nodes/{node}` |
+
+- 节点卡按链路分组（代码生成 / 评审与门禁 / 提交与 PR），显示**状态、耗时、token、
+  证据数**与执行次数（`第 2 次执行`）；
+- 状态四通道编码：颜色 + 形状（实心 / 空心 / 方块 / 菱形 / 虚线）+ 文案，不靠
+  颜色单独区分（第 12.10 章）；
+- 任务详情每 **2 秒轮询**；`rev` 没变就不重渲染，避免闪烁；
+- 深链：`?task=<uuid>&node=N2&tab=output`、`?task=<uuid>&view=delivery`。
+
+### 节点详情四 Tab
+
+| Tab | 内容 |
+|---|---|
+| 概览 | 结论摘要、facts 决策依据、指标、产物引用、失败原因 |
+| 输入 | N1 的 P0–P3 上下文清单（来源 / 分数 / token / 通道）、裁剪记录；其他节点显示上游产物 |
+| 输出 | diff 与产物原文（`generation.json` / `review.json` / `commit.json` / `PR.md` …） |
+| 日志 | 该节点的 `NodeStarted` / `NodeCompleted` / `NodeFailed` / 跳过决策事件与 payload |
+
+### 四个操作
+
+| 操作 | 行为 | 约束 |
+|---|---|---|
+| 重试 | 从该节点起重跑所在链路（下游一起失效），attempt 从历史值继续编号 | 成功 / 失败 / 跳过可重试；执行中不可 |
+| 跳过 | 写 `DecisionRecorded(decision=skip_node)`；C-Code 停在该节点、下游不执行 | **必填理由**；成功节点不可跳过 |
+| 应用补丁 | `git apply` 到 `data/demo-repo`，成功后写 `DecisionRecorded` 留痕 | 工作区必须干净；反向 check 通过时报"已应用" |
+| 复制 TraceID | 写剪贴板 | — |
+
+`actions[].enabled` 由后端算（第 12.15.7 章），前端只做禁用与原因提示，不重复
+实现状态机。跳过之后点该节点的「重试」即可恢复；被跳过的下游不会假装成功。
+
+### 交付页与 G7
+
+交付页是时间线旁的第二个 Tab，数据来自 `GET /v1/tasks/{id}/delivery`：
+
+| 区块 | 内容 |
+|---|---|
+| 三个效能数 | 总耗时、模型 token、评审问题（附门禁结论与上下文 token） |
+| 交付报告 | G7 产出的 `delivery_report.json`：改动、质量证据、治理、追溯、回滚命令 |
+| 元信息 | 状态、分支、提交 sha、TraceID、节点完成数、重试节点数 |
+| PR.md | 九段式原文（`<pre>`，不做 Markdown 渲染） |
+
+G7「结果交付与效能沉淀」是第 12 个节点（第 9.7 章精简版）：G6 之后单独跑一轮，
+先读最新事件算效能快照，再落 `delivery_report.json`，最后发 `ChainResultPromoted`
+把任务转 `DELIVERED`。
+
+> 快照口径：节点数包含 G7 自己；耗时与 token 只统计 G7 之前的节点（G7 只有几
+> 毫秒，不重复计入）。真实指标表、窗口查询与四层归因在第 10 步做。
+
+### 一次完整点击（5 分钟）
+
+1. 打开 `http://127.0.0.1:8080/ui/`，左栏输入需求 → 创建任务；
+2. 任务头点「运行代码链路」→ N1/N2/N6 变绿，节点卡出现耗时、token、证据数；
+3. 点 N1 → 输入 Tab 看 P0–P3 与裁剪记录；点 N6 → 输出 Tab 看 diff；
+4. 点「评审与门禁」→ R1/R2/R6/G2 出结论；点 G2 → 概览看五项检查；
+5. 点「提交与 PR」→ G1/G3/G4/G6/G7 完成，任务变「已交付」；
+6. 切「交付报告」→ 三个效能数 + 交付报告 + PR.md；
+7. 点 N6 → 「应用补丁」把补丁落到 `data/demo-repo`；「复制 TraceID」演示反查。
+
+还原演示仓库（只动 `data/demo-repo`，不碰真实仓库）：
+
+```bash
+git -C data/demo-repo apply -R ../artifacts/<task_id>/patch.diff
+# 或：git -C data/demo-repo checkout -- .
+```
+
+### 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/v1/projects` | 项目列表（Demo 只有 `key=demo`） |
+| GET | `/v1/tasks` | 任务列表：`state` / `q`（标题、TraceID、任务号）/ `limit` / `offset` |
+| GET | `/v1/tasks/{id}/events` | 事件流（时间线与日志共用的原始事实） |
+| GET | `/v1/tasks/{id}/nodes` | 12 个节点卡：状态 / 耗时 / token / 证据数 / 摘要 |
+| GET | `/v1/tasks/{id}/nodes/{node}` | 节点详情四 Tab + 后端算好的可用操作 |
+| POST | `/v1/tasks/{id}/run` | 跑 N1/N2/N6（等价 `gdc task run`） |
+| POST | `/v1/tasks/{id}/commands` | `RetryNode` / `SkipNode`（保留 `UpdateTaskContext`） |
+| POST | `/v1/tasks/{id}/patch/apply` | 把 `patch.diff` 应用到 `data/demo-repo` |
+| GET | `/v1/tasks/{id}/delivery` | 交付报告 + 三个效能数 + `PR.md` 原文 |
+
+### 实现
+
+| 文件 | 内容 |
+|---|---|
+| `apps/web/index.html` / `app.js` / `style.css` | 三栏单页、节点卡、详情四 Tab、操作、2 秒轮询、交付页 |
+| `packages/core/nodeview.py` | 节点目录、状态推导、节点卡/详情、效能快照（只读事件与产物） |
+| `packages/core/delivery.py` | `DeliveryReport` 与 G7 报告组装 |
+| `packages/chain/ops.py` | `retry_node`（按链路重跑）/ `skip_node`（写决策事件） |
+| `apps/api/routers/workbench.py` | 节点时间线、节点详情、运行、应用补丁、交付页 |
+| `apps/api/routers/projects.py` | 项目列表 |
+
+`GET /v1/tasks/{id}/review|commit|delivery` 都是只读产物，界面轮询不会触发副作用；
+写操作只有「运行 / 重试 / 跳过 / 应用补丁 / 评审 / 提交」六个明确按钮。
+
 ## 抽象与开关
 
-第 16.1 章要求四个抽象先定下来，当前已落三个：
+第 16.1 章要求四个抽象先定下来，当前已落三个；`Notifier` 以界面轮询落地：
 
 | 抽象 | 位置 | Demo 实现 | 后续替换 |
 |---|---|---|---|
 | `ModelClient` | `packages/core/model_client.py` | `MockModel` / `OpenAICompatibleModel` + 回退包装 | 多模型网关 |
 | `ArtifactStore` | `packages/core/artifacts.py` | `LocalArtifactStore`，落 `./data/artifacts` | MinIO / 对象存储 |
 | `Indexer` | `packages/core/indexer.py` | `DbCodeIndexer`：tree-sitter C# + `code_files` / `code_symbols` | 向量索引、多语言、增量 |
-| `Notifier` | 第九步 | — | SSE / 轮询 |
+| `Notifier` | `apps/web/app.js` | 2 秒轮询任务详情 | SSE 推送 / `Last-Event-ID` 重连 |
 
 `GDC_MODEL_MOCK=true`（默认）走 Mock；设为 false 时必须配置网关。网关不可达
 且 `GDC_MODEL_FALLBACK_MOCK=true` 时自动回退 Mock，并在事件与 CLI 摘要里标记，
@@ -751,13 +872,21 @@ gdc commit run ──► PlanGenerated(chain.commit)
 | GET | `/health` | 存活探针，不依赖数据库，恒 200 |
 | GET | `/v1/health` | 健康检查，附数据库连通性；不通时 `status=degraded` |
 | GET | `/v1/version` | 应用版本与 schema 版本（迁移接入后回填） |
+| GET | `/v1/projects` | 项目列表（界面选工作空间） |
 | POST | `/v1/tasks` | 建任务：写 `tasks` + `TaskCreated`；带 `Idempotency-Key` 可重放 |
+| GET | `/v1/tasks` | 任务列表：状态筛选 + 标题 / TraceID / 任务号搜索 |
 | GET | `/v1/tasks/{id}` | 任务详情：读事件流重放出 `state` / `rev` |
-| POST | `/v1/tasks/{id}/commands` | 通用命令；当前只开 `UpdateTaskContext`，带 `base_rev` 乐观锁 |
+| GET | `/v1/tasks/{id}/events` | 事件流（`after_rev` 增量拉取） |
+| POST | `/v1/tasks/{id}/commands` | `UpdateTaskContext` / `RetryNode` / `SkipNode`，带 `base_rev` 乐观锁 |
+| GET | `/v1/tasks/{id}/nodes` | 12 个节点卡（状态 / 耗时 / token / 证据数） |
+| GET | `/v1/tasks/{id}/nodes/{node}` | 节点详情四 Tab + 可用操作 |
+| POST | `/v1/tasks/{id}/run` | 跑 N1/N2/N6（界面「运行代码链路」） |
+| POST | `/v1/tasks/{id}/patch/apply` | 把 `patch.diff` 应用到 `data/demo-repo` |
+| GET | `/v1/tasks/{id}/delivery` | 交付报告 + 三个效能数 + `PR.md` 原文 |
 | POST | `/v1/retrieve` | 统一检索入口：两路召回 + RRF + P0–P3 裁剪，返回 `frag_id` / `score` / `sources` |
 | POST | `/v1/tasks/{id}/review` | 跑 R1/R2/R6 + G2，返回报告与门禁结论 |
 | GET | `/v1/tasks/{id}/review` | 读最近一次 `review.json` / `gate.json` |
-| POST | `/v1/tasks/{id}/commit` | 跑 G1/G3/G4/G6，返回分支、提交、PR 与任务状态 |
+| POST | `/v1/tasks/{id}/commit` | 跑 G1/G3/G4/G6/G7，返回分支、提交、PR、交付报告与任务状态 |
 | GET | `/v1/tasks/{id}/commit` | 读最近一次 `commit.json` / `pr.json` |
 | GET | `/v1/tasks/{id}/pr` | 返回 `PR.md` 原文（Markdown 文本） |
 
@@ -769,7 +898,7 @@ CLI：
 | `gdc index build [--force] [--root PATH]` | tree-sitter 重建项目索引；sha 未变自动跳过 |
 | `gdc review run <task_id>` | 跑 R1/R2/R6 + G2，写评审与门禁事件/产物 |
 | `gdc review check --patch PATH` | 离线评审一个 patch，不写事件；门禁 block 时退出码 1 |
-| `gdc commit run <task_id> [--type T] [--version V] [--patch PATH]` | 跑 G1/G3/G4/G6；门禁 block 退出码 1，钩子失败退出码 1 |
+| `gdc commit run <task_id> [--type T] [--version V] [--patch PATH]` | 跑 G1/G3/G4/G6/G7；门禁 block 退出码 1，钩子失败退出码 1 |
 | `make run-task ID=<task_id>` | 同上（需要 make） |
 | `make review ID=<task_id>` | 同上（需要 make） |
 | `make review-check PATCH=<path>` | 同上（需要 make） |
@@ -801,9 +930,9 @@ alembic current          # 当前版本
 ```
 
 当前两个迁移：`projects / tasks / task_events`，以及第六步的
-`code_files / code_symbols`。第七、八步没有新增表：评审报告、门禁结论、分支、提交与
-PR 都是节点产物（`review.json` / `gate.json` / `branch.json` / `commit.json` /
-`PR.md`）+ 事件，符合事件溯源口径。
+`code_files / code_symbols`。第七、八、九步没有新增表：评审报告、门禁结论、分支、提交、
+PR 与交付报告都是节点产物（`review.json` / `gate.json` / `branch.json` /
+`commit.json` / `PR.md` / `delivery_report.json`）+ 事件，符合事件溯源口径。
 
 ## 测试
 
@@ -818,6 +947,9 @@ mypy apps packages
 R1 diff 解析、R2 命名/魔数/空实现、R6 verdict 与 hash、G2 五项检查与阻断、
 G1 分支命名、G3 消息与 scope 三路信号、G4 临时索引提交/钩子回滚/工作区隔离、
 G6 九段式 PR、`POST/GET /v1/tasks/{id}/commit` 契约与幂等。
+第九步另有工作台接口测试：任务列表与 TraceID 搜索、12 节点卡、节点详情四块、
+重试 attempt 编号与下游重跑、跳过必填理由并停在 N1、应用补丁与重复应用、
+交付页与 G7 重试后仍保持 `DELIVERED`。
 集成测试覆盖：索引幂等与重建、N1 真实检索装配（used / dropped 落事件）、
 检索不可用时的回退、评审链路 R1/R2/R6/G2 落事件与幂等、提交链路在真实
 StateStore 上转 `DELIVERED` 且重复执行不写事件。

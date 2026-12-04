@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _GIT_TIMEOUT_S = 60
-_GIT_CONFIG = ("-c", "core.autocrlf=false", "-c", "core.quotepath=false")
+GIT_CONFIG_ARGS = ("-c", "core.autocrlf=false", "-c", "core.quotepath=false")
 
 
 class GitError(Exception):
@@ -232,11 +232,11 @@ def create_commit_in_bare_repo(
             "GIT_COMMITTER_NAME": author_name,
             "GIT_COMMITTER_EMAIL": author_email,
         }
-        index_args = [*_GIT_CONFIG, "read-tree", base_sha]
+        index_args = [*GIT_CONFIG_ARGS, "read-tree", base_sha]
         run_git(index_args, cwd=work, env=env)
 
         apply_args = [
-            *_GIT_CONFIG,
+            *GIT_CONFIG_ARGS,
             "apply",
             "--cached",
             "--whitespace=nowarn",
@@ -249,10 +249,10 @@ def create_commit_in_bare_repo(
                 apply_args, exc.returncode, f"补丁应用不到基线 {base_sha[:7]}：{exc.stderr}"
             ) from exc
 
-        tree_sha = run_git([*_GIT_CONFIG, "write-tree"], cwd=work, env=env).stdout.strip()
+        tree_sha = run_git([*GIT_CONFIG_ARGS, "write-tree"], cwd=work, env=env).stdout.strip()
         commit_sha = run_git(
             [
-                *_GIT_CONFIG,
+                *GIT_CONFIG_ARGS,
                 "commit-tree",
                 tree_sha,
                 "-p",

@@ -15,6 +15,7 @@ from chain.codegen import run_codegen_chain
 from chain.commit import (
     BRANCH_ARTIFACT,
     COMMIT_ARTIFACT,
+    DELIVERY_REPORT_ARTIFACT,
     MESSAGE_ARTIFACT,
     PR_ARTIFACT,
     PR_MARKDOWN,
@@ -92,10 +93,11 @@ async def test_commit_chain_end_to_end(
     )
 
     assert result.skipped is False
-    assert [record.node_id for record in result.nodes] == ["G1", "G3", "G4", "G6"]
+    assert [record.node_id for record in result.nodes] == ["G1", "G3", "G4", "G6", "G7"]
     assert result.state is TaskState.DELIVERED
     assert result.commit is not None
     assert result.pr is not None
+    assert result.delivery is not None
 
     view = await store.replay(task_id)
     assert view.state is TaskState.DELIVERED
@@ -107,7 +109,7 @@ async def test_commit_chain_end_to_end(
         for event in events
         if event.type == EventType.NODE_COMPLETED.value
     ]
-    assert completed[-4:] == ["G1", "G3", "G4", "G6"]
+    assert completed[-5:] == ["G1", "G3", "G4", "G6", "G7"]
     promoted = [
         event
         for event in events
@@ -124,6 +126,7 @@ async def test_commit_chain_end_to_end(
         COMMIT_ARTIFACT,
         PR_ARTIFACT,
         PR_MARKDOWN,
+        DELIVERY_REPORT_ARTIFACT,
     ):
         assert artifacts.path_for(task_id, name).exists(), name
 

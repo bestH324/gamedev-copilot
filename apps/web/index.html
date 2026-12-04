@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GDC 工作台</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <strong>GameDev Copilot</strong>
+        <span class="brand-sub">本地 Demo 工作台</span>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span id="project-label" class="muted"></span>
+      <span id="conn-state" class="conn">连接中</span>
+      <a class="link" href="/docs" target="_blank" rel="noreferrer">API 文档</a>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="left" aria-label="任务列表">
+      <form id="new-task" class="new-task">
+        <label for="requirement">新任务需求</label>
+        <textarea id="requirement" name="requirement" rows="3" maxlength="8000"
+          placeholder="例如：修复技能冷却负值导致的空引用" required></textarea>
+        <div class="new-task-row">
+          <input id="title" name="title" maxlength="200" placeholder="标题（留空取需求首行）" />
+          <button class="btn btn-primary" type="submit">创建任务</button>
+        </div>
+      </form>
+
+      <div class="list-tools">
+        <input id="search" type="search" placeholder="搜索标题 / TraceID / 任务号" />
+        <div class="filters" id="filters" role="group" aria-label="状态筛选">
+          <button class="chip is-active" type="button" data-state="">全部</button>
+          <button class="chip" type="button" data-state="PENDING">待执行</button>
+          <button class="chip" type="button" data-state="RUNNING">执行中</button>
+          <button class="chip" type="button" data-state="FAILED">失败</button>
+          <button class="chip" type="button" data-state="DELIVERED">已交付</button>
+        </div>
+      </div>
+
+      <ul id="task-list" class="task-list" aria-live="polite"></ul>
+      <p id="task-list-empty" class="empty">还没有任务：输入需求创建第一条</p>
+    </aside>
+
+    <section class="center" aria-label="任务执行">
+      <div id="task-placeholder" class="placeholder">
+        <h2>选一条任务开始</h2>
+        <p>左侧创建或选择任务；创建后点「运行代码链路」跑 N1 → N2 → N6，再依次评审与提交。</p>
+      </div>
+
+      <div id="task-view" class="task-view" hidden>
+        <header class="task-head">
+          <div class="task-head-main">
+            <div class="task-head-title">
+              <h2 id="task-title"></h2>
+              <span id="task-level" class="badge level"></span>
+              <span id="task-state" class="state"></span>
+            </div>
+            <div class="task-head-meta">
+              <span id="task-trace" class="mono"></span>
+              <button class="btn btn-ghost" id="copy-trace" type="button">复制 TraceID</button>
+              <span id="task-rev" class="muted"></span>
+            </div>
+          </div>
+          <div class="task-head-actions" id="task-actions">
+            <button class="btn" type="button" data-action="run">运行代码链路</button>
+            <button class="btn" type="button" data-action="review">评审与门禁</button>
+            <button class="btn" type="button" data-action="commit">提交与 PR</button>
+            <button class="btn btn-ghost" type="button" data-action="refresh">刷新</button>
+          </div>
+        </header>
+
+        <nav class="center-tabs" role="tablist" aria-label="任务视图">
+          <button class="tab is-active" type="button" role="tab" data-tab="timeline">节点时间线</button>
+          <button class="tab" type="button" role="tab" data-tab="delivery">交付报告</button>
+        </nav>
+
+        <div id="timeline-view" class="timeline" role="tabpanel"></div>
+
+        <div id="delivery-view" class="delivery" role="tabpanel" hidden>
+          <div id="delivery-stats" class="stat-grid"></div>
+          <div id="delivery-report" class="panel" hidden>
+            <div class="panel-head">
+              <h3>交付报告</h3>
+              <span id="delivery-report-id" class="muted"></span>
+            </div>
+            <div id="delivery-report-body" class="section-body"></div>
+          </div>
+          <div id="delivery-meta" class="meta-grid"></div>
+          <div class="panel">
+            <div class="panel-head">
+              <h3>PR.md</h3>
+              <span id="delivery-md-state" class="muted"></span>
+            </div>
+            <pre id="delivery-markdown" class="pre">尚未生成交付报告：先跑评审与门禁，再提交。</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="right" id="detail" aria-label="节点详情">
+      <div id="detail-placeholder" class="placeholder small">
+        <h3>节点详情</h3>
+        <p>点击中间时间线上的节点卡，查看概览、输入、输出与日志。</p>
+      </div>
+
+      <div id="detail-view" hidden>
+        <header class="detail-head">
+          <div class="detail-title">
+            <span id="detail-node" class="node-id"></span>
+            <h3 id="detail-name"></h3>
+          </div>
+          <span id="detail-status" class="state"></span>
+        </header>
+
+        <div class="detail-metrics" id="detail-metrics"></div>
+
+        <nav class="detail-tabs" role="tablist" aria-label="节点详情视图">
+          <button class="tab is-active" type="button" data-dtab="overview">概览</button>
+          <button class="tab" type="button" data-dtab="input">输入</button>
+          <button class="tab" type="button" data-dtab="output">输出</button>
+          <button class="tab" type="button" data-dtab="logs">日志</button>
+        </nav>
+
+        <div id="detail-body" class="detail-body"></div>
+        <footer class="detail-actions" id="detail-actions"></footer>
+      </div>
+    </aside>
+  </main>
+
+  <dialog id="reason-dialog" class="dialog">
+    <form method="dialog">
+      <h3>跳过节点</h3>
+      <p id="reason-node" class="muted"></p>
+      <label for="reason-text">理由（必填，用于审计与门禁豁免追踪）</label>
+      <textarea id="reason-text" rows="3" maxlength="500"></textarea>
+      <div class="dialog-actions">
+        <button class="btn" type="submit" value="cancel">取消</button>
+        <button class="btn btn-danger" type="submit" value="confirm">确认跳过</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import Text, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -29,7 +29,36 @@ from core.tasks import (
     make_trace_id,
     resolve_level,
 )
-from shared.enums import EventType, TaskState
+from shared.enums import EventType, TaskLevel, TaskState
+
+
+@dataclass(frozen=True)
+class TaskSummaryView:
+    """任务列表项：读 tasks 投影，不逐条重放事件。"""
+
+    task_id: UUID
+    project_id: UUID
+    task_no: str
+    title: str
+    level: TaskLevel
+    state: TaskState
+    rev: int
+    trace_id: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class ProjectView:
+    """项目列表项：界面用来选工作空间（Demo 只有一个 demo 项目）。"""
+
+    project_id: UUID
+    key: str
+    name: str
+    engine: str
+    engine_version: str | None
+    current_version: str | None
+
 
 
 @dataclass(frozen=True)
@@ -211,6 +240,90 @@ class StateStore:
     async def replay(self, task_id: UUID, at_rev: int | None = None) -> TaskView:
         async with self._session_factory() as session:
             return await self._replay_in(session, task_id, at_rev)
+
+    async def list_projects(self) -> list[ProjectView]:
+        """项目列表：界面选工作空间用；Demo 只有一个 demo 项目。"""
+        async with self._session_factory() as session:
+            rows = (
+                await session.scalars(select(Project).order_by(Project.created_at))
+            ).all()
+        return [
+            ProjectView(
+                project_id=row.id,
+                key=row.key,
+                name=row.name,
+                engine=row.engine,
+                engine_version=row.engine_version,
+                current_version=row.current_version,
+            )
+            for row in rows
+        ]
+
+    async def list_tasks(
+        self,
+        *,
+        project_id: UUID | None = None,
+        state: TaskState | None = None,
+        query: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[TaskSummaryView], int]:
+        """任务列表（第 15.5.2 章）：按创建时间倒序，支持状态筛选与关键字搜索。
+
+        搜索覆盖标题、TraceID 与任务号；TraceID 搜索是硬要求（第 12.4 章），
+        提交信息里的 `GDC-TASK-...` 必须能直接粘进来定位任务。
+        """
+        conditions = []
+        if project_id is not None:
+            conditions.append(Task.project_id == project_id)
+        if state is not None:
+            conditions.append(Task.state == state.value)
+        if query:
+            needle = query.strip()
+            pattern = f"%{needle}%"
+            search_terms = [
+                Task.title.ilike(pattern),
+                Task.trace_id.ilike(pattern),
+                cast(Task.id, Text).ilike(pattern),
+            ]
+            # 界面显示的是 TASK-XXXXXXXX；把它映射成 uuid 前缀再搜一次
+            upper = needle.upper()
+            if upper.startswith("TASK-") and len(upper) > 5:
+                prefix = upper[5:].lower()
+                search_terms.append(cast(Task.id, Text).ilike(f"{prefix}%"))
+            conditions.append(or_(*search_terms))
+
+        async with self._session_factory() as session:
+            total = await session.scalar(
+                select(func.count()).select_from(Task).where(*conditions)
+            )
+            rows = (
+                await session.scalars(
+                    select(Task)
+                    .where(*conditions)
+                    .order_by(Task.created_at.desc())
+                    .limit(limit)
+                    .offset(offset)
+                )
+            ).all()
+        return (
+            [
+                TaskSummaryView(
+                    task_id=row.id,
+                    project_id=row.project_id,
+                    task_no=make_task_no(row.id),
+                    title=row.title,
+                    level=TaskLevel(row.level),
+                    state=TaskState(row.state),
+                    rev=row.rev,
+                    trace_id=row.trace_id,
+                    created_at=row.created_at,
+                    updated_at=row.updated_at,
+                )
+                for row in rows
+            ],
+            int(total or 0),
+        )
 
     async def events(self, task_id: UUID, *, after_rev: int = 0) -> list[EventView]:
         """按 rev 升序读取事件流；给节点执行器判断"哪些节点已完成"。"""
