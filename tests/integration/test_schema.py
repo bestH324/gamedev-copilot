@@ -1,67 +1,19 @@
 """迁移与三张表的集成测试（需要本地 PostgreSQL）。
 
-隔离方式：重建独立测试库 gdc_test，再跑 alembic upgrade head。
+库的准备在 tests/integration/conftest.py：重建 gdc_test 并跑到 head。
 默认跳过；运行：pytest -m integration
 """
 
-import os
-from collections.abc import Iterator
-from pathlib import Path
 from uuid import UUID
 
-import psycopg
 import pytest
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import create_engine, inspect, make_url, select
+from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from core.models import Project, Task, TaskEvent
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-TEST_DSN = os.getenv(
-    "GDC_TEST_PG_DSN",
-    "postgresql+psycopg://postgres:gdc@localhost:5432/gdc_test",
-)
-
 pytestmark = pytest.mark.integration
-
-
-@pytest.fixture(scope="module")
-def migrated_db() -> Iterator[str]:
-    url = make_url(TEST_DSN)
-    dbname = url.database
-    assert dbname, "测试 DSN 必须带库名"
-
-    try:
-        with psycopg.connect(
-            host=url.host,
-            port=url.port,
-            user=url.username,
-            password=url.password,
-            dbname="postgres",
-            autocommit=True,
-            connect_timeout=3,
-        ) as conn:
-            conn.execute(
-                psycopg.sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
-                    psycopg.sql.Identifier(dbname)
-                )
-            )
-            conn.execute(
-                psycopg.sql.SQL("CREATE DATABASE {}").format(
-                    psycopg.sql.Identifier(dbname)
-                )
-            )
-    except psycopg.OperationalError as exc:
-        pytest.skip(f"本地 PostgreSQL 不可用：{exc}")
-
-    config = Config(str(REPO_ROOT / "alembic.ini"))
-    config.set_main_option("sqlalchemy.url", TEST_DSN)
-    command.upgrade(config, "head")
-
-    yield TEST_DSN
 
 
 def _make_task(project_id: UUID, *, suffix: str, state: str = "PENDING") -> Task:

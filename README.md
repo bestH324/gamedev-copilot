@@ -11,7 +11,7 @@
 |---|---|---|
 | 1 | 起骨架：目录 / pyproject / compose / `.env.example` / `/health` | ✅ |
 | 2 | 建三张表：`projects`、`tasks`、`task_events` + 首个迁移 + 枚举 | ✅ |
-| 3 | 事件与状态回放 | ⬜ |
+| 3 | 事件与状态回放：StateStore / 创建与详情接口 / 幂等 / 乐观锁 | ✅ |
 | 4 | 跑通一个节点（MockModel + N1/N2/N6） | ⬜ |
 | 5–11 | 真实模型 / 检索 / 评审 / 提交 / 界面 / 指标 / 一键演示 | ⬜ |
 
@@ -22,10 +22,11 @@ gdc/
 ├─ apps/api/            FastAPI 入口、路由（api.main:app）
 ├─ packages/
 │  ├─ shared/           配置、日志、枚举（enums.py 是枚举单一来源）
-│  └─ core/             数据库基座、三张表的 ORM 模型、状态机（状态机下一步）
+│  └─ core/             模型、StateStore、状态回放、领域错误
 ├─ migrations/          Alembic；versions/ 下有首个迁移
+├─ scripts/seed.py      种子：确保 demo 项目存在
 ├─ tests/unit/          不需要数据库的单元测试
-├─ tests/integration/   需要本地 PG 的迁移与约束测试
+├─ tests/integration/   需要本地 PG 的迁移、约束与 StateStore 测试
 ├─ alembic.ini
 ├─ docker-compose.yml   只起 PG16
 ├─ pyproject.toml
@@ -61,8 +62,9 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 
-# 4. 建表
+# 4. 建表 + 种子
 alembic upgrade head
+python scripts/seed.py             # 建 demo 项目，打印 project_id
 
 # 5. 起 API
 python -m uvicorn api.main:app --reload \
@@ -86,8 +88,30 @@ Windows PowerShell 没有 `make` 时，直接用上面的原生命令；有 make
 | GET | `/health` | 存活探针，不依赖数据库，恒 200 |
 | GET | `/v1/health` | 健康检查，附数据库连通性；不通时 `status=degraded` |
 | GET | `/v1/version` | 应用版本与 schema 版本（迁移接入后回填） |
+| POST | `/v1/tasks` | 建任务：写 `tasks` + `TaskCreated`；带 `Idempotency-Key` 可重放 |
+| GET | `/v1/tasks/{id}` | 任务详情：读事件流重放出 `state` / `rev` |
+| POST | `/v1/tasks/{id}/commands` | 通用命令；当前只开 `UpdateTaskContext`，带 `base_rev` 乐观锁 |
 
 `/docs` 是自动生成的 OpenAPI 页面，契约与实现同源。
+
+### 事件与状态
+
+```
+POST /v1/tasks ──► tasks 行（投影） + TaskCreated(rev=1) 事件
+POST commands  ──► 追加事件（rev+1，base_rev 校验） + 更新投影
+GET  /v1/tasks ──► 按 rev 折叠事件流 → state / context / rev / event_count
+```
+
+- 事件是唯一事实源；`tasks.state` 只是投影，详情页以重放结果为准。
+- 幂等：`idempotency_key` 唯一，重复提交返回首次结果（POST 创建重放返回 200）。
+- 乐观锁：`base_rev` 与当前 `rev` 不一致返回 409（`STATE_CONFLICT`），不覆盖写入。
+- 错误统一信封：`{"error": {"code", "message", "details", "trace_id"}}`（第 15.5.1 章）。
+
+```bash
+curl -X POST http://127.0.0.1:8080/v1/tasks \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-1' \
+  -d '{"project_id":"<seed 打印的 id>","title":"修复技能冷却负值","requirement":"技能冷却为负时读取剩余时间会空引用"}'
+```
 
 ## 迁移
 
@@ -101,7 +125,7 @@ alembic current          # 当前版本
 
 ```bash
 pytest                 # 单元测试，不需要数据库
-pytest -m integration  # 迁移与约束测试：重建 gdc_test 库并跑 upgrade head
+pytest -m integration  # 集成测试：重建 gdc_test、跑迁移、写事件、验约束
 ruff check .           # 静态检查
 mypy apps packages
 ```

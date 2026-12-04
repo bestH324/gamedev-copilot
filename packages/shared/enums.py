@@ -47,3 +47,36 @@ class ProjectEngine(StrEnum):
     UNITY = "unity"
     UE = "ue"
     OTHER = "other"
+
+
+class EventType(StrEnum):
+    """事件类型（第 5.4 章）。落库为 task_events.type 的文本值。"""
+
+    TASK_CREATED = "TaskCreated"
+    TASK_CONTEXT_UPDATED = "TaskContextUpdated"
+    PLAN_GENERATED = "PlanGenerated"
+    NODE_STARTED = "NodeStarted"
+    NODE_COMPLETED = "NodeCompleted"
+    NODE_FAILED = "NodeFailed"
+    CHAIN_RESULT_PROMOTED = "ChainResultPromoted"
+    DECISION_RECORDED = "DecisionRecorded"
+    HUMAN_GATE_OPENED = "HumanGateOpened"
+    HUMAN_GATE_RESOLVED = "HumanGateResolved"
+    ROLLBACK_APPLIED = "RollbackApplied"
+    TASK_SEALED = "TaskSealed"
+
+
+class ErrorCode(StrEnum):
+    """统一错误信封的错误码（第 15.5.1 章）。"""
+
+    UNAUTHORIZED = "UNAUTHORIZED"
+    FORBIDDEN = "FORBIDDEN"
+    NOT_FOUND = "NOT_FOUND"
+    VALIDATION_ERROR = "VALIDATION_ERROR"
+    STATE_CONFLICT = "STATE_CONFLICT"
+    PRESET_UNKNOWN = "PRESET_UNKNOWN"
+    INDEX_STALE = "INDEX_STALE"
+    NO_RESULT = "NO_RESULT"
+    BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
+    RATE_LIMITED = "RATE_LIMITED"
+    INTERNAL = "INTERNAL"

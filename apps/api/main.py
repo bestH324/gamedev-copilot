@@ -9,7 +9,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from api.routers import health
+from api.errors import install_error_handlers
+from api.routers import health, tasks
 from core.db import dispose_engine
 from shared import __version__
 from shared.logging import setup_logging
@@ -43,6 +44,8 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     app.include_router(health.router)
+    app.include_router(tasks.router)
+    install_error_handlers(app)
 
     @app.get("/", include_in_schema=False)
     async def root() -> dict[str, str]:
