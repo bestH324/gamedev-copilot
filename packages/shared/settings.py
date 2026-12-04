@@ -49,6 +49,16 @@ class Settings(BaseSettings):
     # 评审与门禁（第七步）：warning 超过阈值才给 conditional（第 7.6.2 章）
     review_warning_threshold: int = Field(default=5, ge=0, le=100)
 
+    # 提交与 PR（第八步）：提交只写本地裸仓库，不碰真实仓库（第 16.3 章）
+    commit_bare_repo_dir: Path = Path("./data/demo-repo.git")
+    commit_base_branch: str = "main"
+    # 分支名 version 段；真实系统取 projects.current_version
+    commit_default_version: str = "0.1.0"
+    commit_author_name: str = "GDC Demo"
+    commit_author_email: str = "demo@gdc.local"
+    # H8 大文件阈值：补丁超过上限即阻断
+    commit_max_patch_bytes: int = Field(default=2_000_000, ge=1024)
+
     # 模型：Demo 默认 Mock，真实模型是可选展示路径（ADR-89）
     model_mock: bool = True
     # OpenAI 兼容网关，填到 /v1 为止；代码会拼 /chat/completions

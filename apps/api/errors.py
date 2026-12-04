@@ -11,7 +11,12 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from chain.executor import NodeExecutionError
 from core.errors import (
+    CommitBlockedError,
+    CommitHookError,
+    CommitInputError,
+    CommitNotFound,
     ProjectNotFound,
     ReviewInputError,
     ReviewNotFound,
@@ -89,6 +94,50 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ReviewNotFound)
     async def _review_not_found(_: Request, exc: ReviewNotFound) -> JSONResponse:
         return error_response(ErrorCode.NOT_FOUND, str(exc), status_code=404)
+
+    @app.exception_handler(CommitInputError)
+    async def _commit_input_error(_: Request, exc: CommitInputError) -> JSONResponse:
+        # 缺补丁 / 缺评审 / 补丁已变化：客户端应先完成上一步，不是 500
+        return error_response(ErrorCode.STATE_CONFLICT, str(exc), status_code=409)
+
+    @app.exception_handler(CommitBlockedError)
+    async def _commit_blocked(_: Request, exc: CommitBlockedError) -> JSONResponse:
+        return error_response(
+            ErrorCode.STATE_CONFLICT,
+            str(exc),
+            status_code=409,
+            details={"blocking": exc.blocking},
+        )
+
+    @app.exception_handler(CommitNotFound)
+    async def _commit_not_found(_: Request, exc: CommitNotFound) -> JSONResponse:
+        return error_response(ErrorCode.NOT_FOUND, str(exc), status_code=404)
+
+    @app.exception_handler(CommitHookError)
+    async def _commit_hook_error(_: Request, exc: CommitHookError) -> JSONResponse:
+        return error_response(
+            ErrorCode.VALIDATION_ERROR,
+            str(exc),
+            status_code=422,
+            details={"failed_hooks": exc.failed},
+        )
+
+    @app.exception_handler(NodeExecutionError)
+    async def _node_execution_error(_: Request, exc: NodeExecutionError) -> JSONResponse:
+        # 钩子失败在节点层被包成 NodeExecutionError；把可操作的原因还原出来
+        if isinstance(exc.cause, CommitHookError):
+            return error_response(
+                ErrorCode.VALIDATION_ERROR,
+                str(exc.cause),
+                status_code=422,
+                details={"node": exc.node_id, "failed_hooks": exc.cause.failed},
+            )
+        return error_response(
+            ErrorCode.INTERNAL,
+            str(exc),
+            status_code=500,
+            details={"node": exc.node_id, "attempts": exc.attempts},
+        )
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:

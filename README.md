@@ -16,7 +16,8 @@
 | 5 | 接真实模型：OpenAI 兼容网关 + JSON Schema 校验 + 重试 + token/耗时 | ✅ |
 | 6 | 检索与上下文装配：tree-sitter 索引 + 符号/关键词两路 + RRF + P0–P3 预算裁剪 | ✅ |
 | 7 | 评审与门禁：R1 解析 diff + R2 三条规则 + R6 报告 + G2 增量静态检查与 hash 匹配 | ✅ |
-| 8–11 | 提交 / 界面 / 指标 / 一键演示 | ⬜ |
+| 8 | 提交与 PR：G1 分支 + G3 提交消息 + G4 临时索引提交 + G6 九段式 `PR.md` + TraceID 三处注入 | ✅ |
+| 9–11 | 界面 / 指标与归因 / 一键演示 | ⬜ |
 
 ## 目录结构
 
@@ -30,7 +31,9 @@ gdc/
 │  ├─ core/              DB 模型、StateStore、ModelClient / ArtifactStore、diff 工具
 │  │                     code_parser.py（tree-sitter C#）、indexer.py、retrieval.py
 │  │                     review.py / review_rules.py（R1/R2）、gate.py（G2）
+│  │                     branch.py / commit_message.py / commit.py / pr.py / git_repo.py
 │  └─ chain/             C-Code：N1/N2/N6；C-Review：R1/R2/R6 + G2 门禁
+│                         C-Commit：G1/G3/G4/G6（分支 / 消息 / 提交 / PR）
 ├─ migrations/           Alembic；versions/ 下有表结构迁移
 ├─ scripts/seed.py       种子：demo 项目 + data/demo-repo + 代码索引
 ├─ scripts/dev_openai_stub.py  本地 OpenAI 兼容网关（仅离线联调）
@@ -515,6 +518,217 @@ gdc review run ──► PlanGenerated(chain.review)
 
 同一 `review_hash` 重复执行直接跳过；补丁变了 hash 不同，会自动重评并重跑门禁。
 
+## 提交与 PR（第八步）
+
+目标：G2 放行后，任务在**本地裸仓库**里落一个真实提交与一个分支，并生成九段式
+`PR.md`；commit footer、事件 facts、PR 三处都带同一个 Trace-ID。
+
+链路位置：
+
+```
+gdc commit run ──► G1 分支（裸仓库 + 命名校验 + 基线 sha）
+                    │
+                    ├─► G3 提交消息（type/scope/subject + Refs + Trace-ID）
+                    │
+                    ├─► G4 临时索引提交（H1–H9 钩子）
+                    │
+                    └─► G6 PR.md（九段式）+ pr.json
+                              │
+                   ChainResultPromoted（stage=delivered）→ 任务 DELIVERED
+```
+
+### 跑一次提交
+
+```bash
+gdc commit run <task_id>
+# 或：make commit ID=<task_id>
+```
+
+前置：已执行 `gdc task run` 与 `gdc review run`，且门禁结论不是 `block`。
+输出示例：
+
+```
+✓ G1 分支创建与命名校验  11ms  attempt=1
+    分支 fix/0.1.0/TASK-438329CD-skill-cooldown（基线 c166fdb，新建）
+✓ G3 规范化提交内容  0ms  attempt=1
+    fix(battle): 修复技能冷却负值导致的空引用（14 字符，scope 候选 3 路）
+✓ G4 本地提交与前置钩子  207ms  attempt=1
+    提交 71bf308 到 fix/0.1.0/TASK-438329CD-skill-cooldown，1 个文件（+2/-1），钩子 pass 5 / skipped 4
+✓ G6 PR 描述生成  1ms  attempt=1
+    PR pr_17379931a67d：九段描述，head 71bf308，回滚 git revert 71bf3088...
+状态    DELIVERED
+分支    fix/0.1.0/TASK-438329CD-skill-cooldown
+提交    71bf3088ebdc6e1119248f46cf2e1ede8889356e（base c166fdb）
+钩子    pass 5 / skipped 4 / failed 0（H1–H9，失败不产生提交）
+PR 文件 F:\mi\project\gdc\data\artifacts\<task_id>\PR.md
+验证    git --git-dir=data/demo-repo.git log --all --grep=GDC-TASK-438329CD-1779ed4
+```
+
+### 两个仓库、一个临时索引
+
+| 路径 | 角色 | 谁写 |
+|---|---|---|
+| `./data/demo-repo` | 目标仓库工作区，只作为基线来源 | `scripts/seed.py` / 人工 |
+| `./data/demo-repo.git` | 本地裸仓库，分支与提交落在这里 | G1 / G4 |
+| 系统临时目录 `gdc-index-*` | 临时索引 + patch + 消息文件 | G4，结束后整体删除 |
+
+G4 不 `git add`、不切分支、不 checkout 工作区：
+
+```
+read-tree <base_sha>                          # 临时索引从基线开始
+git apply --cached --whitespace=nowarn patch  # 只写索引，不落工作区
+git write-tree                                # 内容树
+git commit-tree <tree> -p <base_sha> -F msg   # 提交对象
+git update-ref refs/heads/<branch> <sha> <old>  # 带旧值校验，防并发覆盖
+```
+
+任一钩子 failed → 不执行 `update-ref`：分支不前进、工作区不改、临时目录丢弃，
+不会留下半提交状态（第 9.4.4 章）。
+
+### 分支与提交消息
+
+分支名是可执行正则（第 9.1.1 章）：
+
+```
+{type}/{version}/{task_no}-{slug}
+例：fix/0.1.0/TASK-438329CD-skill-cooldown
+```
+
+| 段 | 来源 | 校验 |
+|---|---|---|
+| `type` | 需求关键词（修复→fix / 新增→feat / 优化→perf / 重构→refactor …） | `CommitType` 枚举，可用 `--type` 覆盖 |
+| `version` | `GDC_COMMIT_DEFAULT_VERSION`（默认 `0.1.0`；真实系统取 `projects.current_version`） | `\d+\.\d+\.\d+` |
+| `task_no` | 任务号 `TASK-{8 位}`（ADR-90：主键是 uuid，任务号只进名字） | `TASK-[0-9A-Z]{4,12}` |
+| `slug` | 英文标题词 → 目标符号 `Battle.Skill.CoolDown` → `skill-cooldown`；都没有则 `task-{8 位}` | 小写字母数字连字符，≤40 |
+
+提交消息（第 9.3.1 章）：
+
+```
+fix(battle): 修复技能冷却负值导致的空引用
+
+背景：技能冷却为负时读取剩余时间会空引用
+改动：1 个文件（+2/-1），涉及 Battle.Skill.CoolDown
+质量：评审 approve（severe 0 / warning 0）；门禁 pass
+
+Refs: task://<task_id>
+Trace-ID: GDC-TASK-438329CD-1779ed4
+```
+
+- subject ≤ 50 字符；首行 `type(scope): subject`、空行、body、空行、footer；
+- scope 三路信号：路径（权重 3）> 依赖（2）> 变更内容（1），冲突时路径优先，
+  三路候选都写进 `commit_message.json`，PR 第 ③ 段展示依据；
+- `Trace-ID` 锁定：G3 只注入不生成，H5 校验它还在；改存档文件时附
+  `BREAKING CHANGE: ...`（第 9.3.3 章）。
+
+### 提交前钩子（H1–H9 的 Demo 子集）
+
+| 钩子 | 检查 | Demo 行为 | 失败 |
+|---|---|---|---|
+| H1 格式化 | 自动修 | skipped：新增行由 G2 兜底 | 不阻断 |
+| H2 lint | 全量 lint | skipped：G2 只查改动行 | 不阻断 |
+| H3 增量编译 | 编译 | skipped：Demo 未接 Unity 编译 | 不阻断 |
+| H4 单测 | 相关子集 | skipped：Demo 未收集单测 | 不阻断 |
+| H5 提交消息 | type/scope/subject + Trace-ID | 与 G3 同一把尺子 | **阻断** |
+| H6 Shader | 预编译 | 无 shader 则 pass；有则 skipped 提示人工 | 不阻断 |
+| H7 配置表 | 格式校验 | 无配表则 pass；有则 skipped 提示人工 | 不阻断 |
+| H8 大文件 | 补丁字节数 | 超过 `GDC_COMMIT_MAX_PATCH_BYTES`（默认 2MB） | **阻断** |
+| H9 敏感信息 | 新增行扫描 | 私钥 / AKIA / `api_key = "..."` / Bearer / 连接串 | **阻断** |
+
+钩子结论写进 `commit.json` 与 `NodeCompleted:G4` 的 facts，`skipped` 不算通过，
+PR 第 ⑥ 段如实写"未执行"。
+
+### 九段式 `PR.md`
+
+`./data/artifacts/{task_id}/PR.md`，第 9.6.1 章精简版：
+
+| 段 | 内容 |
+|---|---|
+| ① 变更概述 | 一句话 + 需求 + 任务链接 |
+| ② 改动清单 | 文件 / 变更性质 / 增删行 |
+| ③ 关键实现 | 目标符号、签名、生成摘要、假设、评审/门禁、scope 依据 |
+| ④ 视觉证据 | 不适用（Demo 无 UI 改动，**不编造截图**） |
+| ⑤ 性能证据 | 不适用（Demo 未接 Profiler，**不编造数字**） |
+| ⑥ 测试说明 | 补丁可应用、增量静态检查、规则命中、编译/单测未执行 |
+| ⑦ 风险与回滚 | 风险点 + `git revert <sha>` + 回滚后验证 |
+| ⑧ 热更标记 | 不可热更：C# 代码需重新打包 |
+| ⑨ 追溯 | Trace-ID、任务、分支/基线、提交、评审报告、门禁、证据文件 |
+
+### TraceID 三处注入
+
+格式 `GDC-{task_no}-{short_hash}`；`short_hash` 在任务创建时由需求摘要生成，
+之后不再变化（`core/tasks.py`），因此可以稳定反查任务。
+
+| 位置 | 形式 | 谁写 |
+|---|---|---|
+| commit footer | `Trace-ID: GDC-TASK-...-...` | G4 |
+| 事件 facts | `NodeCompleted:G4/G6` 的 `trace_id` + `ChainResultPromoted` payload | 执行器 / 链路 |
+| `PR.md` | 标题下显式一行 + 第 ⑨ 段 | G6 |
+
+设计文档第 9.7.4 章列了六处；Demo 只做第 16.2 章要求的三处，审计记录、效能记录、
+可观测 span 留到第九、十步（字段位已留在事件与产物里）。
+
+> **为什么不是 commit sha**：第 16.2 章写的是 `GDC-{task}-{sha短}`，但一个提交
+> 无法把"自己的 sha"写进自己的消息（sha 由消息算出）。Demo 沿用第 5.2 / 15.2.3
+> 章的 `GDC-{task}-{hash}`：`short_hash` 取需求摘要、任务创建时确定，提交阶段只
+> 注入不重算，保证 commit / 事件 / PR 三处是同一个值，且能按 `tasks.trace_id`
+> 直接反查任务。提交本身的 sha 完整写在 `commit.json`、`PR.md` 第 ⑨ 段与事件
+> facts 里。
+
+### 验证提交
+
+```bash
+git --git-dir=data/demo-repo.git branch -a
+git --git-dir=data/demo-repo.git log --all --oneline --grep=GDC-TASK-438329CD-1779ed4
+git --git-dir=data/demo-repo.git show <sha>:Assets/Scripts/Battle/Skill.cs
+```
+
+工作区 `data/demo-repo` 不会被改动：提交只发生在裸仓库，补丁是否应用到工作区由
+界面/人工决定（第十六章"不碰真实仓库"）。
+
+### 门禁、失败与幂等
+
+| 场景 | 行为 |
+|---|---|
+| G2 `block` | 直接拒绝，返回 409 / 退出码 1，**不建分支**，任务停在 `RUNNING` |
+| 评审后补丁变了 | hash 不匹配 → 409「请重新执行 gdc review run」 |
+| 钩子 failed | 不产生提交，分支停在基线，返回 422 / 退出码 1，任务 `FAILED`（可重试） |
+| 同一补丁重复提交 | `commit.json` 的 `patch_hash` 一致 → 跳过，不重复写事件 |
+| 补充/返工后补丁变化 | 旧产物失效，重跑 G1/G3/G4/G6；分支用 `update-ref` 前进 |
+
+### `POST/GET /v1/tasks/{id}/commit` 与 `GET .../pr`
+
+```bash
+curl -X POST http://127.0.0.1:8080/v1/tasks/<task_id>/commit
+curl http://127.0.0.1:8080/v1/tasks/<task_id>/commit
+curl http://127.0.0.1:8080/v1/tasks/<task_id>/pr     # 返回 PR.md 原文
+```
+
+- POST 跑 G1/G3/G4/G6，返回 `state`（`DELIVERED`）、`branch`、`commit`、`pr`；
+- GET `/commit` 只读 `commit.json` / `pr.json`，界面轮询不会触发提交；
+- GET `/pr` 直接返回 Markdown 文本，方便页面展示与复制。
+
+### 实现与事件
+
+| 文件 | 内容 |
+|---|---|
+| `packages/core/branch.py` | 分支命名正则、type 推断、slug 三路来源、分段校验 |
+| `packages/core/commit_message.py` | 三路 scope、subject 截断、消息格式化与校验、BREAKING 检测 |
+| `packages/core/commit.py` | H1–H9 钩子、提交编排、`CommitResult` |
+| `packages/core/git_repo.py` | 裸仓库准备、`read-tree/apply --cached/commit-tree/update-ref`、日志查询 |
+| `packages/core/pr.py` | 九段式 PR、回滚命令、幂等键 |
+| `packages/chain/commit.py` | G1/G3/G4/G6 节点与 `run_commit_chain`（按补丁 hash 幂等/续跑） |
+| `packages/chain/patches.py` | 评审与提交共用的 patch 读取口径 |
+| `apps/api/routers/commits.py` | `POST/GET /v1/tasks/{id}/commit`、`GET .../pr` |
+
+```
+gdc commit run ──► PlanGenerated(chain.commit)
+                   ├─ NodeStarted:G1 → NodeCompleted:G1（分支 + base_sha）
+                   ├─ NodeStarted:G3 → NodeCompleted:G3（消息 + Trace-ID）
+                   ├─ NodeStarted:G4 → NodeCompleted:G4（commit sha + 钩子）
+                   ├─ NodeStarted:G6 → NodeCompleted:G6（PR + 九段）
+                   └─ ChainResultPromoted（stage=delivered）→ 任务 DELIVERED
+```
+
 ## 抽象与开关
 
 第 16.1 章要求四个抽象先定下来，当前已落三个：
@@ -543,6 +757,9 @@ gdc review run ──► PlanGenerated(chain.review)
 | POST | `/v1/retrieve` | 统一检索入口：两路召回 + RRF + P0–P3 裁剪，返回 `frag_id` / `score` / `sources` |
 | POST | `/v1/tasks/{id}/review` | 跑 R1/R2/R6 + G2，返回报告与门禁结论 |
 | GET | `/v1/tasks/{id}/review` | 读最近一次 `review.json` / `gate.json` |
+| POST | `/v1/tasks/{id}/commit` | 跑 G1/G3/G4/G6，返回分支、提交、PR 与任务状态 |
+| GET | `/v1/tasks/{id}/commit` | 读最近一次 `commit.json` / `pr.json` |
+| GET | `/v1/tasks/{id}/pr` | 返回 `PR.md` 原文（Markdown 文本） |
 
 CLI：
 
@@ -552,9 +769,11 @@ CLI：
 | `gdc index build [--force] [--root PATH]` | tree-sitter 重建项目索引；sha 未变自动跳过 |
 | `gdc review run <task_id>` | 跑 R1/R2/R6 + G2，写评审与门禁事件/产物 |
 | `gdc review check --patch PATH` | 离线评审一个 patch，不写事件；门禁 block 时退出码 1 |
+| `gdc commit run <task_id> [--type T] [--version V] [--patch PATH]` | 跑 G1/G3/G4/G6；门禁 block 退出码 1，钩子失败退出码 1 |
 | `make run-task ID=<task_id>` | 同上（需要 make） |
 | `make review ID=<task_id>` | 同上（需要 make） |
 | `make review-check PATCH=<path>` | 同上（需要 make） |
+| `make commit ID=<task_id>` | 同上（需要 make） |
 | `make index` | 同上（需要 make） |
 | `make model-stub` | 起本地 OpenAI 兼容网关，离线联调真实 HTTP 路径 |
 
@@ -582,22 +801,26 @@ alembic current          # 当前版本
 ```
 
 当前两个迁移：`projects / tasks / task_events`，以及第六步的
-`code_files / code_symbols`。第七步没有新增表：评审报告与门禁结论是节点产物
-（`review.json` / `gate.json`）+ `NodeCompleted` 事件，符合事件溯源口径。
+`code_files / code_symbols`。第七、八步没有新增表：评审报告、门禁结论、分支、提交与
+PR 都是节点产物（`review.json` / `gate.json` / `branch.json` / `commit.json` /
+`PR.md`）+ 事件，符合事件溯源口径。
 
 ## 测试
 
 ```bash
-pytest                 # 单元测试，不需要数据库
+pytest                 # 单元测试，不需要数据库（含临时 git 仓库的提交测试）
 pytest -m integration  # 集成测试：重建 gdc_test、跑迁移、StateStore、链路、索引与检索
 ruff check .           # 静态检查
 mypy apps packages
 ```
 
 单元测试覆盖：解析器符号口径、Query 改写、RRF/预算裁剪、`POST /v1/retrieve` 契约、
-R1 diff 解析、R2 命名/魔数/空实现、R6 verdict 与 hash、G2 五项检查与阻断。
+R1 diff 解析、R2 命名/魔数/空实现、R6 verdict 与 hash、G2 五项检查与阻断、
+G1 分支命名、G3 消息与 scope 三路信号、G4 临时索引提交/钩子回滚/工作区隔离、
+G6 九段式 PR、`POST/GET /v1/tasks/{id}/commit` 契约与幂等。
 集成测试覆盖：索引幂等与重建、N1 真实检索装配（used / dropped 落事件）、
-检索不可用时的回退、评审链路 R1/R2/R6/G2 落事件与幂等。
+检索不可用时的回退、评审链路 R1/R2/R6/G2 落事件与幂等、提交链路在真实
+StateStore 上转 `DELIVERED` 且重复执行不写事件。
 
 集成测试默认不跑（`addopts` 里排除了 `integration` 标记）；
 可用 `GDC_TEST_PG_DSN` 指向别的测试库，测试会先 drop 再 create。
@@ -607,5 +830,6 @@ R1 diff 解析、R2 命名/魔数/空实现、R6 verdict 与 hash、G2 五项检
 - 事件先行：新能力先定义"写什么事件"，再写逻辑（第 16.3 章）。
 - 每个 PR 垂直：表 + 写入 + 接口 + 测试一起进。
 - Mock 常驻：`GDC_MODEL_MOCK=true` 是演示兜底，不删。
-- 不碰真实仓库：Git 操作只在 `data/demo-repo` 与临时目录里做。
+- 不碰真实仓库：Git 操作只在 `data/demo-repo`、`data/demo-repo.git` 与临时索引里做。
+- 提交不污染工作区：G4 只写裸仓库对象与临时索引，不 `git add`、不 checkout。
 - 配置只走环境变量（前缀 `GDC_`），密钥不落库、不落代码。

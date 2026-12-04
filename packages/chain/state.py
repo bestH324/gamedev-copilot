@@ -7,13 +7,17 @@ from dataclasses import dataclass, field
 from typing import Protocol
 from uuid import UUID
 
+from core.branch import BranchPlan
 from core.codegen import (
     CodeDeliveryPackage,
     ContextBundle,
     GenerationResult,
     NodeProduct,
 )
+from core.commit import CommitResult
+from core.commit_message import CommitDraft
 from core.gate import GateResult
+from core.pr import PullRequest
 from core.review import ReviewReport, ReviewScope
 from core.review_rules import RuleResult
 
@@ -45,6 +49,11 @@ class ChainState:
     rule_result: RuleResult | None = None
     review: ReviewReport | None = None
     gate: GateResult | None = None
+    # 第八步：提交链路在同一个任务态上传递分支、消息、提交与 PR
+    branch_plan: BranchPlan | None = None
+    commit_draft: CommitDraft | None = None
+    commit: CommitResult | None = None
+    pr: PullRequest | None = None
     extras: dict[str, object] = field(default_factory=dict)
 
 

@@ -6,7 +6,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from core.commit import CommitResult
 from core.gate import GateResult
+from core.pr import PullRequest
 from core.replay import TaskView
 from core.review import ReviewReport
 from shared.enums import TaskLevel, TaskState
@@ -195,4 +197,19 @@ class ReviewRunResponse(BaseModel):
     rev: int
     report: ReviewReport | None = None
     gate: GateResult | None = None
+    skipped: bool = False
+
+
+class CommitRunResponse(BaseModel):
+    """`POST/GET /v1/tasks/{id}/commit`：分支、提交、PR 与任务状态。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: UUID
+    trace_id: str
+    rev: int
+    state: TaskState
+    branch: str | None = None
+    commit: CommitResult | None = None
+    pr: PullRequest | None = None
     skipped: bool = False

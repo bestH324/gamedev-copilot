@@ -3,7 +3,7 @@ COMPOSE ?= docker compose
 
 .DEFAULT_GOAL := help
 
-.PHONY: help up down logs install migrate seed api run-task review review-check model-stub index test test-int lint
+.PHONY: help up down logs install migrate seed api run-task review review-check commit model-stub index test test-int lint
 
 help:
 	@echo "make up         起本地依赖（PG16）"
@@ -15,6 +15,7 @@ help:
 	@echo "make run-task   顺序跑 N1/N2/N6：make run-task ID=<task_id>"
 	@echo "make review     跑 R1/R2/R6 + G2：make review ID=<task_id>"
 	@echo "make review-check 离线评审一个 patch：make review-check PATCH=<path>"
+	@echo "make commit     跑 G1/G3/G4/G6（分支/提交/PR）：make commit ID=<task_id>"
 	@echo "make model-stub 起本地 OpenAI 兼容网关（离线联调真实 HTTP 路径）"
 	@echo "make index      tree-sitter 重建代码索引（第六步）"
 	@echo "make test       跑单元测试（不需要数据库）"
@@ -50,6 +51,9 @@ review:
 
 review-check:
 	$(PY) -m cli.main review check --patch $(PATCH)
+
+commit:
+	$(PY) -m cli.main commit run $(ID)
 
 model-stub:
 	$(PY) scripts/dev_openai_stub.py

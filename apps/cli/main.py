@@ -4,6 +4,8 @@
 `./data/artifacts/{task_id}/`，事件由执行器写进 `task_events`。
 第六步新增 `gdc index build`：tree-sitter 索引 demo 目标仓库，
 `task run` 的 N1 会用它做两路召回（不可用时回退写死上下文）。
+第八步新增 `gdc commit run`：G1 分支 → G3 消息 → G4 提交 → G6 PR，
+提交只写 `data/demo-repo.git`，不碰真实仓库。
 """
 
 import argparse
@@ -18,12 +20,20 @@ from uuid import UUID
 from sqlalchemy import select
 
 from chain.codegen import ChainRun, run_codegen_chain
+from chain.commit import CommitRun, run_commit_chain
 from chain.executor import NodeExecutionError
 from chain.review import ReviewRun, review_patch_offline, run_review_chain
 from core.artifacts import LocalArtifactStore
+from core.commit import CommitOptions, workspace_from_settings
 from core.db import dispose_engine, get_session_factory
 from core.demo_project import ensure_demo_repo
-from core.errors import ReviewInputError, TaskNotFound
+from core.errors import (
+    CommitBlockedError,
+    CommitHookError,
+    CommitInputError,
+    ReviewInputError,
+    TaskNotFound,
+)
 from core.gate import GateResult
 from core.indexer import DbCodeIndexer
 from core.model_client import ModelNotConfigured, create_model_client
@@ -31,7 +41,7 @@ from core.models import Project
 from core.retrieval import Retriever
 from core.review import ReviewReport
 from core.statestore import StateStore
-from shared.enums import GateVerdict
+from shared.enums import CommitType, GateVerdict
 from shared.logging import setup_logging
 from shared.settings import Settings, get_settings
 
@@ -39,6 +49,7 @@ PATCH_NAME = "patch.diff"
 CONTEXT_NAME = "context.json"
 REPORT_NAME = "review.json"
 GATE_NAME = "gate.json"
+PR_NAME = "PR.md"
 
 
 def _uuid_arg(raw: str) -> UUID:
@@ -92,6 +103,31 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="warning 超过该值给 conditional（默认取配置）",
     )
+
+    commit = subparsers.add_parser("commit", help="提交与 PR 操作")
+    commit_subparsers = commit.add_subparsers(dest="commit_command", required=True)
+    commit_run = commit_subparsers.add_parser(
+        "run", help="G1 分支 → G3 消息 → G4 提交 → G6 PR"
+    )
+    commit_run.add_argument("task_id", type=_uuid_arg, help="任务 UUID")
+    commit_run.add_argument(
+        "--patch",
+        type=Path,
+        default=None,
+        help="用指定 diff 代替 N6 产物（需先对同一补丁跑过评审）",
+    )
+    commit_run.add_argument(
+        "--type",
+        dest="commit_type",
+        choices=[item.value for item in CommitType],
+        default=None,
+        help="覆盖提交类型（默认按需求关键词推断）",
+    )
+    commit_run.add_argument(
+        "--version",
+        default=None,
+        help="覆盖分支 version 段（默认取 GDC_COMMIT_DEFAULT_VERSION）",
+    )
     return parser
 
 
@@ -131,6 +167,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "review" and args.review_command == "check":
         return _review_check(args, settings)
+
+    if args.command == "commit" and args.commit_command == "run":
+        return asyncio.run(_run_commit(args, settings))
 
     parser.error("未知命令")  # pragma: no cover - argparse 已拦住
     return 2
@@ -294,6 +333,111 @@ def _print_review_body(report: ReviewReport, gate: GateResult | None) -> None:
             print(f"        {blocking.file}:{blocking.line or 0}")
 
 
+async def _run_commit(args: argparse.Namespace, settings: Settings) -> int:
+    patch_text: str | None = None
+    if args.patch is not None:
+        path: Path = args.patch
+        if not path.exists():
+            print(f"补丁不存在：{path}", file=sys.stderr)
+            return 2
+        try:
+            patch_text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"读取补丁失败：{exc}", file=sys.stderr)
+            return 2
+
+    options = CommitOptions(
+        version=args.version,
+        commit_type=CommitType(args.commit_type) if args.commit_type else None,
+    )
+    store = StateStore()
+    artifacts = LocalArtifactStore(settings.artifacts_dir)
+    try:
+        result = await run_commit_chain(
+            args.task_id,
+            store=store,
+            artifacts=artifacts,
+            workspace=workspace_from_settings(),
+            options=options,
+            patch_text=patch_text,
+        )
+    except TaskNotFound as exc:
+        print(f"任务不存在：{exc}", file=sys.stderr)
+        return 2
+    except CommitBlockedError as exc:
+        print(str(exc), file=sys.stderr)
+        for message in exc.blocking:
+            print(f"  阻断  {message}", file=sys.stderr)
+        print("门禁未放行：修复评审问题后重新执行 gdc review run", file=sys.stderr)
+        return 1
+    except CommitInputError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except NodeExecutionError as exc:
+        print(str(exc), file=sys.stderr)
+        if isinstance(exc.cause, CommitHookError):
+            for hook in exc.cause.failed:
+                print(f"  钩子  {hook} 未通过", file=sys.stderr)
+            print("本次提交已回滚：分支未前进，工作区未改动", file=sys.stderr)
+        else:
+            print("任务状态 FAILED；修复后重新执行 gdc commit run <task_id>", file=sys.stderr)
+        return 1
+    finally:
+        await dispose_engine()
+
+    _print_commit(result, settings)
+    return 0
+
+
+def _print_commit(result: CommitRun, settings: Settings) -> None:
+    print(f"任务    {result.task_id}")
+    print(f"TraceID {result.trace_id}")
+
+    if result.skipped:
+        print("提交与 PR 已完成，跳过执行（补丁 hash 与提交一致）")
+    else:
+        for record in result.nodes:
+            mark = {
+                "blocked": "✗",
+                "warning": "⚠",
+                "failed": "✗",
+            }.get(record.status, "✓")
+            print(
+                f"{mark} {record.node_id} {record.title}  "
+                f"{record.duration_ms}ms  attempt={record.attempts}"
+            )
+            print(f"    {record.summary}")
+
+    print(f"状态    {result.state.value}")
+    if result.branch is not None:
+        print(f"分支    {result.branch}")
+    if result.commit is not None:
+        commit = result.commit
+        print(f"提交    {commit.commit_sha}（base {commit.base_sha[:7]}）")
+        first_line = commit.message.splitlines()[0] if commit.message else ""
+        print(f"消息    {first_line}")
+        passed = sum(1 for item in commit.hooks if item.status.value == "pass")
+        skipped = sum(1 for item in commit.hooks if item.status.value == "skipped")
+        failed = sum(1 for item in commit.hooks if item.status.value == "failed")
+        print(
+            f"钩子    pass {passed} / skipped {skipped} / failed {failed}"
+            f"（H1–H9，失败不产生提交）"
+        )
+    if result.pr is not None:
+        print(f"PR      {result.pr.pr_id}  {result.pr.title}")
+        print(f"回滚    {result.pr.rollback_command}")
+
+    pr_path = settings.artifacts_dir / str(result.task_id) / PR_NAME
+    if pr_path.exists():
+        print(f"PR 文件 {pr_path.resolve()}")
+    if result.commit is not None:
+        workspace = workspace_from_settings()
+        print(
+            f"验证    git --git-dir={workspace.bare_repo.as_posix()}"
+            f" log --all --grep={result.trace_id}"
+        )
+
+
 async def _demo_project_id() -> UUID:
     async with get_session_factory()() as session:
         project_id = await session.scalar(
@@ -362,7 +506,7 @@ def _print_report(report: ChainRun, settings: Settings) -> None:
             if record.metrics.get("model_fallback"):
                 print("    ⚠ 模型网关不可用，N2 已回退 Mock（原因见 N2 事件 facts）")
 
-    print(f"状态    {report.state.value}（代码链路完成；提交与 PR 在第八步）")
+    print(f"状态    {report.state.value}（代码链路完成；提交与 PR 用 gdc commit run）")
 
     context_path = settings.artifacts_dir / str(report.task_id) / CONTEXT_NAME
     if context_path.exists():

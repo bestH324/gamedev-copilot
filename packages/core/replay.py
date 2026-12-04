@@ -52,6 +52,9 @@ STATE_AFTER_EVENT: dict[EventType, TaskState] = {
     EventType.PLAN_GENERATED: TaskState.PLANNED,
     EventType.NODE_STARTED: TaskState.RUNNING,
     EventType.NODE_FAILED: TaskState.FAILED,
+    # 第八步：提交链路完成、PR 已建 → DELIVERED（半终态，合入才 SUCCEEDED）。
+    # Demo 只有 chain.commit 会在 G6 之后发这条事件，其他链路不发。
+    EventType.CHAIN_RESULT_PROMOTED: TaskState.DELIVERED,
 }
 
 

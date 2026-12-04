@@ -108,6 +108,28 @@ class GateVerdict(StrEnum):
     BLOCK = "block"
 
 
+class CommitType(StrEnum):
+    """提交类型（第 9.1.1 / 9.3.1 章）：分支名与提交首行共用同一枚举。"""
+
+    FEAT = "feat"
+    FIX = "fix"
+    REFACTOR = "refactor"
+    CHORE = "chore"
+    PERF = "perf"
+    TEST = "test"
+    DOCS = "docs"
+    BUILD = "build"
+
+
+class HookStatus(StrEnum):
+    """提交前钩子结论（第 9.4.2 章）：skipped 不算通过，也不阻断。"""
+
+    PASS = "pass"
+    FIXED = "fixed"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
 class ErrorCode(StrEnum):
     """统一错误信封的错误码（第 15.5.1 章）。"""
 

@@ -67,6 +67,20 @@ class NodeFailedPayload(BaseModel):
     retryable: bool = True
 
 
+class ChainResultPromotedPayload(BaseModel):
+    """提交链路上浮（第 5.4 章 / 9.7.5 章）：PR 已建，任务转 DELIVERED。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chain_id: str
+    stage: str
+    branch: str
+    commit_sha: str
+    trace_id: str
+    pr_id: str
+    pr_ref: str | None = None
+
+
 _PAYLOAD_MODELS: dict[EventType, type[BaseModel]] = {
     EventType.TASK_CREATED: TaskCreatedPayload,
     EventType.TASK_CONTEXT_UPDATED: TaskContextUpdatedPayload,
@@ -74,6 +88,7 @@ _PAYLOAD_MODELS: dict[EventType, type[BaseModel]] = {
     EventType.NODE_STARTED: NodeStartedPayload,
     EventType.NODE_COMPLETED: NodeCompletedPayload,
     EventType.NODE_FAILED: NodeFailedPayload,
+    EventType.CHAIN_RESULT_PROMOTED: ChainResultPromotedPayload,
 }
 
 

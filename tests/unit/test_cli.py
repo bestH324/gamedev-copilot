@@ -45,3 +45,34 @@ def test_parser_accepts_review_check(tmp_path: Path) -> None:
     assert args.command == "review"
     assert args.review_command == "check"
     assert args.patch == patch
+
+
+def test_parser_accepts_commit_run(tmp_path: Path) -> None:
+    patch = tmp_path / "patch.diff"
+    patch.write_text("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n")
+
+    args = build_parser().parse_args(
+        [
+            "commit",
+            "run",
+            str(TASK_ID),
+            "--patch",
+            str(patch),
+            "--type",
+            "feat",
+            "--version",
+            "1.2.3",
+        ]
+    )
+
+    assert args.command == "commit"
+    assert args.commit_command == "run"
+    assert args.task_id == TASK_ID
+    assert args.patch == patch
+    assert args.commit_type == "feat"
+    assert args.version == "1.2.3"
+
+
+def test_parser_rejects_unknown_commit_type() -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["commit", "run", str(TASK_ID), "--type", "wip"])

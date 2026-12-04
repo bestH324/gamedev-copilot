@@ -41,6 +41,8 @@ def _created_event() -> EventView:
 class FakeStateStore:
     def __init__(self) -> None:
         self.events_log: list[EventView] = [_created_event()]
+        # 与真实 StateStore 对齐：同一 idempotency_key 只落一条事件
+        self._idempotency: dict[str, EventView] = {}
 
     async def replay(self, task_id: UUID, at_rev: int | None = None) -> TaskView:
         events = self.events_log
@@ -64,6 +66,14 @@ class FakeStateStore:
         node_id: str | None = None,
         attempt: int | None = None,
     ) -> AppendResult:
+        if idempotency_key is not None:
+            existing_event = self._idempotency.get(idempotency_key)
+            if existing_event is not None:
+                return AppendResult(
+                    event_id=existing_event.event_id,
+                    rev=existing_event.rev,
+                    created=False,
+                )
         rev = self.events_log[-1].rev + 1
         event = EventView(
             event_id=uuid4(),
@@ -79,6 +89,8 @@ class FakeStateStore:
             attempt=attempt,
         )
         self.events_log.append(event)
+        if idempotency_key is not None:
+            self._idempotency[idempotency_key] = event
         return AppendResult(event_id=event.event_id, rev=rev, created=True)
 
 

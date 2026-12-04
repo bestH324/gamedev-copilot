@@ -14,6 +14,7 @@ from typing import Any
 from uuid import UUID
 
 from chain.executor import NodeExecutor, NodeRunRecord
+from chain.patches import read_task_patch
 from chain.state import ChainState, CodegenNode, NodeInputError
 from core.artifacts import ArtifactStore
 from core.codegen import NodeProduct
@@ -35,7 +36,6 @@ logger = logging.getLogger(__name__)
 REVIEW_CHAIN = "chain.review"
 COMMIT_CHAIN = "chain.commit"
 NODE_IDS = ("R1", "R2", "R6", "G2")
-PATCH_ARTIFACT = "patch.diff"
 REPORT_ARTIFACT = "review.json"
 GATE_ARTIFACT = "gate.json"
 DEFAULT_WARNING_THRESHOLD = 5
@@ -50,33 +50,6 @@ class ReviewRun:
     gate: GateResult | None = None
     nodes: tuple[NodeRunRecord, ...] = ()
     skipped: bool = False
-
-
-def _event_patch_ref(events: list[Any]) -> str | None:
-    """从最近一次 N6 事件里取 patch 引用。"""
-    for event in reversed(events):
-        if event.type != EventType.NODE_COMPLETED.value or event.node_id != "N6":
-            continue
-        for artifact in event.payload.get("artifacts", []):
-            ref = str(artifact.get("ref", ""))
-            if ref.endswith(f"/{PATCH_ARTIFACT}"):
-                return ref
-    return None
-
-
-async def _read_patch(
-    task_id: UUID,
-    events: list[Any],
-    artifacts: ArtifactStore,
-) -> tuple[str, str | None]:
-    ref = _event_patch_ref(events)
-    if ref is None:
-        raise ReviewInputError("任务还没有 N6 交付的 patch.diff，请先执行 gdc task run")
-    try:
-        text = await artifacts.read_text(task_id, PATCH_ARTIFACT)
-    except FileNotFoundError as exc:
-        raise ReviewInputError(f"找不到补丁产物 {ref}，请重新执行 gdc task run") from exc
-    return text, ref
 
 
 def _completed_nodes(events: list[Any]) -> set[str]:
@@ -401,7 +374,7 @@ async def run_review_chain(
     events = await store.events(task_id)
 
     if patch_text is None:
-        patch, patch_ref = await _read_patch(task_id, events, artifacts)
+        patch, patch_ref = await read_task_patch(task_id, events, artifacts)
     else:
         patch, patch_ref = patch_text, None
     try:

@@ -38,3 +38,27 @@ class ReviewInputError(Exception):
 
 class ReviewNotFound(Exception):
     """任务还没有评审报告。"""
+
+
+class CommitInputError(Exception):
+    """提交前置条件不满足：缺补丁、缺评审、缺门禁，或基线不可用。"""
+
+
+class CommitNotFound(Exception):
+    """任务还没有提交记录或 PR。"""
+
+
+class CommitBlockedError(Exception):
+    """门禁结论为 block：拒绝创建提交，并把阻断项带回调用方。"""
+
+    def __init__(self, message: str, *, blocking: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.blocking = blocking or []
+
+
+class CommitHookError(Exception):
+    """提交前钩子失败：本次提交整体回滚，不产生 commit。"""
+
+    def __init__(self, message: str, *, failed: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.failed = failed or []
