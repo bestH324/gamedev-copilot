@@ -1,8 +1,8 @@
 """C-Code 链路（第 6 章）：N1 装配 → N2 生成 → N6 交付。
 
-第四步只做三个节点，上下文写死、模型固定 Mock：
 - N1 产出 `context.json`，落 P0–P2 片段与结构化指令；
-- N2 调 `ModelClient`，校验 JSON 契约与补丁可应用，落 `generation.json`；
+- N2 调 `ModelClient`（Mock 或真实网关），校验 JSON 契约与补丁可应用，
+  落 `generation.json`（含 token、耗时、重试次数与回退标记）；
 - N6 落 `patch.diff` 与 `delivery.json`。
 节点流程之外不写数据库；事件由执行器统一追加。
 """
@@ -10,7 +10,6 @@
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
 from uuid import UUID, uuid4
 
 from chain.executor import NodeExecutor, NodeRunRecord
@@ -26,7 +25,7 @@ from core.codegen import (
     StructuredInstruction,
 )
 from core.demo_project import DEMO_FILES, DEMO_SKILL_BUGGY, DEMO_SKILL_PATH
-from core.model_client import ModelClient, ModelRequest, ModelResponse
+from core.model_client import ModelClient, ModelRequest, ModelResponse, parse_json_object
 from core.patch import PatchStats, check_patch_applies, normalize_diff, summarize_diff
 from core.replay import EventView
 from core.statestore import StateStore
@@ -213,6 +212,11 @@ class N2Generate:
             "model": response.model_name,
             "tokens_in": response.tokens_in,
             "tokens_out": response.tokens_out,
+            "model_latency_ms": response.latency_ms,
+            "model_attempts": response.attempts,
+            "validation_errors": list(response.validation_errors),
+            "fallback": response.fallback,
+            "fallback_reason": response.fallback_reason,
             "request": {
                 "system": request.system,
                 "prompt": request.prompt,
@@ -240,16 +244,23 @@ class N2Generate:
             produced_by=self.node_id,
         )
 
+        fallback_note = "，网关不可用已回退 Mock" if response.fallback else ""
         return NodeProduct(
             node=self.node_id,
             summary=(
                 f"生成 {len(stats.files)} 个文件（+{stats.additions}/-{stats.deletions}），"
-                f"模型 {response.model_name}"
+                f"模型 {response.model_name}{fallback_note}"
+                f"（{response.attempts} 次尝试，{response.latency_ms}ms）"
             ),
             artifacts=[reference],
             evidence=list(result.refs_used),
             facts={
                 "model": response.model_name,
+                "model_attempts": response.attempts,
+                "model_latency_ms": response.latency_ms,
+                "model_fallback": response.fallback,
+                "model_fallback_reason": response.fallback_reason,
+                "validation_errors": list(response.validation_errors),
                 "files": [item.path for item in stats.files],
                 "additions": stats.additions,
                 "deletions": stats.deletions,
@@ -259,6 +270,10 @@ class N2Generate:
             metrics={
                 "tokens_in": response.tokens_in,
                 "tokens_out": response.tokens_out,
+                "tokens_total": response.tokens_in + response.tokens_out,
+                "model_latency_ms": response.latency_ms,
+                "model_attempts": response.attempts,
+                "model_fallback": response.fallback,
             },
             reuse_hint="补丁已通过 git apply --check；同模型同输入可复现",
         )
@@ -266,7 +281,11 @@ class N2Generate:
     @staticmethod
     def _parse_result(response: ModelResponse) -> GenerationResult:
         try:
-            data = response.structured if response.structured is not None else _loads(response.text)
+            data = (
+                response.structured
+                if response.structured is not None
+                else parse_json_object(response.text)
+            )
             return GenerationResult.model_validate(data)
         except Exception as exc:  # noqa: BLE001 - 统一转成节点输出错误再重试
             raise NodeOutputError(f"模型输出不符合契约：{exc}") from exc
@@ -331,19 +350,6 @@ class N6Deliver:
             },
             reuse_hint=package.reuse_hint,
         )
-
-
-def _loads(text: str) -> dict[str, Any]:
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        cleaned = "\n".join(lines)
-    value = json.loads(cleaned)
-    if not isinstance(value, dict):
-        raise NodeOutputError("模型输出必须是 JSON 对象")
-    return value
 
 
 def _completed_nodes(events: list[EventView]) -> set[str]:

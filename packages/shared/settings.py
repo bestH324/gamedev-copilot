@@ -8,6 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -38,10 +39,17 @@ class Settings(BaseSettings):
 
     # 模型：Demo 默认 Mock，真实模型是可选展示路径（ADR-89）
     model_mock: bool = True
+    # OpenAI 兼容网关，填到 /v1 为止；代码会拼 /chat/completions
     model_gateway_url: str = ""
     model_default: str = "gpt-4.1"
     model_api_key: str = ""
     model_timeout_s: int = 120
+    # 输出不合格时的修正次数（不含首答）；第 16.2 章要求 2 次
+    model_json_retries: int = Field(default=2, ge=0, le=5)
+    # 部分本地网关不认 response_format，可关掉；Schema 仍在提示词里
+    model_json_mode: bool = True
+    # 网关不可达/限流/5xx 时回退 Mock，保证离线演示能跑完
+    model_fallback_mock: bool = True
 
 
 @lru_cache(maxsize=1)

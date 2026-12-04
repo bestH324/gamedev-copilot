@@ -47,7 +47,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_stdio() -> None:
+    """Windows 管道/重定向默认用 GBK，会把 ✓ 打崩；统一按 UTF-8 输出。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_stdio()
+
     # Windows 默认 ProactorEventLoop 不支持 psycopg 异步，入口处统一换掉
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -101,11 +115,19 @@ def _print_report(report: ChainRun, settings: Settings) -> None:
         print("N1/N2/N6 已全部完成，跳过执行（事件幂等保护）")
     else:
         for record in report.nodes:
+            token_note = ""
+            if "tokens_in" in record.metrics:
+                token_note = (
+                    f"  tokens={record.metrics['tokens_in']}"
+                    f"/{record.metrics['tokens_out']}"
+                )
             print(
                 f"✓ {record.node_id} {record.title}  "
-                f"{record.duration_ms}ms  attempt={record.attempts}"
+                f"{record.duration_ms}ms  attempt={record.attempts}{token_note}"
             )
             print(f"    {record.summary}")
+            if record.metrics.get("model_fallback"):
+                print("    ⚠ 模型网关不可用，N2 已回退 Mock（原因见 N2 事件 facts）")
 
     print(f"状态    {report.state.value}（代码链路完成；提交与 PR 在第八步）")
 

@@ -13,7 +13,8 @@
 | 2 | 建三张表：`projects`、`tasks`、`task_events` + 首个迁移 + 枚举 | ✅ |
 | 3 | 事件与状态回放：StateStore / 创建与详情接口 / 幂等 / 乐观锁 | ✅ |
 | 4 | 跑通一个节点：ModelClient/MockModel + N1/N2/N6 + 执行器 + CLI | ✅ |
-| 5–11 | 真实模型 / 检索 / 评审 / 提交 / 界面 / 指标 / 一键演示 | ⬜ |
+| 5 | 接真实模型：OpenAI 兼容网关 + JSON Schema 校验 + 重试 + token/耗时 | ✅ |
+| 6–11 | 检索 / 评审 / 提交 / 界面 / 指标 / 一键演示 | ⬜ |
 
 ## 目录结构
 
@@ -28,6 +29,7 @@ gdc/
 │  └─ chain/             C-Code 链路：N1/N2/N6 + 节点执行器
 ├─ migrations/           Alembic；versions/ 下有首个迁移
 ├─ scripts/seed.py       种子：demo 项目 + data/demo-repo
+├─ scripts/dev_openai_stub.py  本地 OpenAI 兼容网关（仅离线联调）
 ├─ tests/unit/           不需要数据库的单元测试
 ├─ tests/integration/    需要本地 PG 的迁移、约束、StateStore 与链路测试
 ├─ alembic.ini
@@ -103,7 +105,8 @@ gdc task run <task_id>
 
 ```
 ✓ N1 上下文装配与指令化  1ms  attempt=1
-✓ N2 定向生成  114ms  attempt=1  生成 1 个文件（+2/-1）
+✓ N2 定向生成  118ms  attempt=1  tokens=1234/567
+    生成 1 个文件（+2/-1），模型 gpt-4.1（1 次尝试，115ms）
 ✓ N6 交付封装  1ms  attempt=1  patch.diff 已落盘
 状态 RUNNING（代码链路完成；提交与 PR 在第八步）
 ```
@@ -113,7 +116,7 @@ gdc task run <task_id>
 | 文件 | 来源 | 内容 |
 |---|---|---|
 | `context.json` | N1 | P0–P2 上下文片段 + 结构化指令（目标/约束/验收/引用编号） |
-| `generation.json` | N2 | 模型输入输出、token、符号契约、补丁统计 |
+| `generation.json` | N2 | 模型输入输出、token、耗时、重试次数、回退标记、符号契约、补丁统计 |
 | `patch.diff` | N6 | 统一 diff，可直接 `git apply` |
 | `delivery.json` | N6 | CodeDeliveryPackage 精简版：补丁引用、假设、复用提示 |
 
@@ -140,19 +143,86 @@ gdc task run   ──► PlanGenerated（PENDING → PLANNED）
 - 任务停在 `RUNNING` 是正确的：N6 只完成代码交付，任务级 `DELIVERED`
   要等第 8 步提交与 PR 链路跑完。
 
+## 接真实模型（第五步）
+
+节点代码不变，只换 `ModelClient` 的实现。`MockModel` 保留为离线兜底开关。
+
+### 配置
+
+```bash
+GDC_MODEL_MOCK=false
+GDC_MODEL_GATEWAY_URL=https://api.openai.com/v1   # 填到 /v1 为止
+GDC_MODEL_DEFAULT=gpt-4.1
+GDC_MODEL_API_KEY=...                              # 只从环境注入，不写进 .env
+GDC_MODEL_JSON_RETRIES=2                           # 首答 + 最多 2 次修正
+GDC_MODEL_JSON_MODE=true                           # 网关不认 response_format 时设 false
+GDC_MODEL_FALLBACK_MOCK=true                       # 不可达/限流/5xx 时回退 Mock
+```
+
+| 开关 | 默认 | 行为 |
+|---|---|---|
+| `GDC_MODEL_MOCK` | `true` | `true` 完全离线；`false` 走真实网关 |
+| `GDC_MODEL_FALLBACK_MOCK` | `true` | 只兜网络类错误，不掩盖"模型输出质量差" |
+| `GDC_MODEL_JSON_RETRIES` | `2` | 输出不合格时把校验错误回灌给模型再试 |
+
+实现要点：
+
+- 只依赖 `POST {gateway}/chat/completions`，OpenAI 兼容即可，不绑厂商；
+- 输出用 `GenerationResult.model_json_schema()` 做 JSON Schema 校验，
+  不是只判断"能不能 parse"；
+- 校验失败时把错误路径与原因作为下一轮修复提示，最多修正两次；
+- 4xx（如 401）立即失败，不重试也不回退，避免把配置错误伪装成成功；
+- token / 耗时 / 重试次数写入 `NodeCompleted.metrics` 与 `generation.json`：
+  `tokens_in`、`tokens_out`、`tokens_total`、`model_latency_ms`、
+  `model_attempts`、`model_fallback`。
+
+### 无外网验证：stub + 断网回退
+
+仓库带一个 OpenAI 兼容的本地 stub，首次请求**故意**返回缺字段的 JSON，
+第二次才返回合法结果，用来验证真实 HTTP 路径上的 Schema 校验与修正：
+
+```powershell
+# 终端 A
+python scripts/dev_openai_stub.py          # 127.0.0.1:8099
+
+# 终端 B
+$env:GDC_MODEL_MOCK="false"
+$env:GDC_MODEL_GATEWAY_URL="http://127.0.0.1:8099/v1"
+$env:GDC_MODEL_API_KEY="local-stub"
+gdc task run <task_id>
+```
+
+预期：N2 节点 `attempt=1`（执行器没有重跑），模型侧 `attempts=2`；
+`generation.json` 的 `validation_errors` 能看到第一次失败原因。
+
+断网回退（把网关指向一个关闭的端口）：
+
+```powershell
+$env:GDC_MODEL_GATEWAY_URL="http://127.0.0.1:1/v1"
+$env:GDC_MODEL_TIMEOUT_S="2"
+gdc task run <task_id>
+```
+
+预期：N2 摘要出现"网关不可用已回退 Mock"，CLI 额外打印回退提示，
+链路仍产出可 `git apply` 的补丁，事件里 `model_fallback=true`。
+
+> stub 只用于验证协议、校验、重试与回退，不代表真实模型的生成质量。
+> 换成真实网关时只改 `GDC_MODEL_GATEWAY_URL / GDC_MODEL_DEFAULT / GDC_MODEL_API_KEY`。
+
 ## 抽象与开关
 
 第 16.1 章要求四个抽象先定下来，当前已落两个：
 
 | 抽象 | 位置 | Demo 实现 | 后续替换 |
 |---|---|---|---|
-| `ModelClient` | `packages/core/model_client.py` | `MockModel`，固定返回可应用的补丁 | 第五步接 OpenAI 兼容模型，Mock 保留 |
+| `ModelClient` | `packages/core/model_client.py` | `MockModel` / `OpenAICompatibleModel` + 回退包装 | 多模型网关 |
 | `ArtifactStore` | `packages/core/artifacts.py` | `LocalArtifactStore`，落 `./data/artifacts` | MinIO / 对象存储 |
 | `Indexer` | 第六步 | — | tree-sitter + 两路召回 |
 | `Notifier` | 第九步 | — | SSE / 轮询 |
 
-`GDC_MODEL_MOCK=true`（默认）走 Mock；设为 false 时第五步之前会明确报错，
-不会静默退回 Mock。
+`GDC_MODEL_MOCK=true`（默认）走 Mock；设为 false 时必须配置网关。网关不可达
+且 `GDC_MODEL_FALLBACK_MOCK=true` 时自动回退 Mock，并在事件与 CLI 摘要里标记，
+不会静默切换。
 
 ## 接口（本步）
 
@@ -171,6 +241,7 @@ CLI：
 |---|---|
 | `gdc task run <task_id>` | 顺序执行 N1/N2/N6，写事件与产物 |
 | `make run-task ID=<task_id>` | 同上（需要 make） |
+| `make model-stub` | 起本地 OpenAI 兼容网关，离线联调真实 HTTP 路径 |
 
 `/docs` 是自动生成的 OpenAPI 页面，契约与实现同源。
 
