@@ -12,6 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from core.errors import ProjectNotFound, RevisionConflict, TaskNotFound
+from core.indexer import IndexUnavailable
 from shared.enums import ErrorCode
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,15 @@ def install_error_handlers(app: FastAPI) -> None:
             str(exc),
             status_code=404,
             details={"task_id": str(exc.task_id)},
+        )
+
+    @app.exception_handler(IndexUnavailable)
+    async def _index_unavailable(_: Request, exc: IndexUnavailable) -> JSONResponse:
+        # 目标仓库没起/没种子：这不是 500，客户端应看到可操作的 409
+        return error_response(
+            ErrorCode.INDEX_STALE,
+            str(exc),
+            status_code=409,
         )
 
     @app.exception_handler(ProjectNotFound)

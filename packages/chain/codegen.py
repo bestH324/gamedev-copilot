@@ -1,6 +1,7 @@
 """C-Code 链路（第 6 章）：N1 装配 → N2 生成 → N6 交付。
 
-- N1 产出 `context.json`，落 P0–P2 片段与结构化指令；
+- N1 默认用检索装配（符号 + 关键词，P0–P3 预算），检索不可用时回退
+  `build_demo_context`；产出 `context.json`，记录用了/裁了哪些片段；
 - N2 调 `ModelClient`（Mock 或真实网关），校验 JSON 契约与补丁可应用，
   落 `generation.json`（含 token、耗时、重试次数与回退标记）；
 - N6 落 `patch.diff` 与 `delivery.json`。
@@ -8,8 +9,10 @@
 """
 
 import json
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 from chain.executor import NodeExecutor, NodeRunRecord
@@ -25,11 +28,15 @@ from core.codegen import (
     StructuredInstruction,
 )
 from core.demo_project import DEMO_FILES, DEMO_SKILL_BUGGY, DEMO_SKILL_PATH
+from core.indexer import IndexUnavailable
 from core.model_client import ModelClient, ModelRequest, ModelResponse, parse_json_object
 from core.patch import PatchStats, check_patch_applies, normalize_diff, summarize_diff
 from core.replay import EventView
+from core.retrieval import Retriever
 from core.statestore import StateStore
 from shared.enums import EventType, TaskState
+
+logger = logging.getLogger(__name__)
 
 CODEGEN_CHAIN = "chain.codegen"
 NODE_IDS = ("N1", "N2", "N6")
@@ -57,7 +64,7 @@ def _estimate_tokens(text: str) -> int:
 
 
 def build_demo_context(state: ChainState) -> ContextBundle:
-    """第四步写死上下文；第六步换成真实检索，接口不变。"""
+    """离线兜底上下文：检索不可用/未配置时保证 N2 仍有输入（Mock 常驻）。"""
     fragments = [
         ContextFragment(
             frag_id="C1",
@@ -140,14 +147,53 @@ class N1Assemble:
     node_id = "N1"
     title = "上下文装配与指令化"
 
-    def __init__(self, artifacts: ArtifactStore) -> None:
+    def __init__(
+        self,
+        artifacts: ArtifactStore,
+        retriever: Retriever | None = None,
+    ) -> None:
         self._artifacts = artifacts
+        self._retriever = retriever
 
     async def run(self, state: ChainState) -> NodeProduct:
-        if state.context is None:
-            state.context = build_demo_context(state)
-        bundle = state.context
+        retrieval: dict[str, Any] = {"enabled": self._retriever is not None}
+        fallback_reason: str | None = None
 
+        if state.context is None:
+            if self._retriever is not None and state.project_id is not None:
+                try:
+                    bundle = await self._retriever.build_context(
+                        task_id=state.task_id,
+                        project_id=state.project_id,
+                        title=state.title,
+                        requirement=state.requirement,
+                        node=self.node_id,
+                    )
+                except IndexUnavailable as exc:
+                    fallback_reason = f"index_unavailable: {exc}"
+                else:
+                    if bundle.instruction.target.get("symbol"):
+                        state.context = bundle
+                        retrieval.update(bundle.retrieval)
+                    else:
+                        fallback_reason = "no_symbol"
+
+            if state.context is None:
+                # 检索不可用不阻断链路：回退写死上下文并明确记录原因（Mock 常驻）
+                state.context = build_demo_context(state)
+                retrieval.update(
+                    {
+                        "enabled": self._retriever is not None,
+                        "fallback": True,
+                        "fallback_reason": fallback_reason or "disabled",
+                        "routes": {},
+                        "index_ver": None,
+                        "elapsed_ms": 0,
+                    }
+                )
+                logger.warning("N1 retrieval fallback: %s", retrieval["fallback_reason"])
+
+        bundle = state.context
         reference = await self._artifacts.put_text(
             state.task_id,
             "context.json",
@@ -155,17 +201,25 @@ class N1Assemble:
             kind="application/json",
             produced_by=self.node_id,
         )
+
         by_priority: dict[str, int] = {}
         for fragment in bundle.fragments:
             by_priority[fragment.priority] = by_priority.get(fragment.priority, 0) + 1
 
+        summary = (
+            f"装配 {len(bundle.fragments)} 段上下文"
+            f"（P0 {by_priority.get('P0', 0)} / P1 {by_priority.get('P1', 0)}"
+            f" / P2 {by_priority.get('P2', 0)} / P3 {by_priority.get('P3', 0)}）"
+            f"，裁剪 {len(bundle.dropped)} 段"
+        )
+        if bundle.degraded:
+            summary += f"，降级 {len(bundle.degraded)} 段"
+        if retrieval.get("fallback"):
+            summary += f"；检索回退（{retrieval.get('fallback_reason')}）"
+
         return NodeProduct(
             node=self.node_id,
-            summary=(
-                f"装配 {len(bundle.fragments)} 段上下文"
-                f"（P0 {by_priority.get('P0', 0)} / P1 {by_priority.get('P1', 0)}"
-                f" / P2 {by_priority.get('P2', 0)}）"
-            ),
+            summary=summary,
             artifacts=[reference],
             evidence=[fragment.frag_id for fragment in bundle.fragments],
             facts={
@@ -173,9 +227,33 @@ class N1Assemble:
                 "by_priority": by_priority,
                 "used_tokens": bundle.used_tokens,
                 "budget_tokens": bundle.budget_tokens,
-                "dropped": len(bundle.dropped),
+                "truncated": bundle.truncated,
+                "index_ver": bundle.index_ver,
+                "retrieval": retrieval,
+                "target": bundle.instruction.target,
+                # 节点详情要回答"用了哪几段、裁了哪几段、为什么"
+                "used": [
+                    {
+                        "frag_id": fragment.frag_id,
+                        "priority": fragment.priority,
+                        "kind": fragment.kind,
+                        "source": fragment.source,
+                        "symbol": fragment.symbol,
+                        "tokens_est": fragment.tokens_est,
+                        "score": fragment.score,
+                        "sources": list(fragment.sources),
+                        "trimmed": fragment.trimmed,
+                    }
+                    for fragment in bundle.fragments
+                ],
+                "dropped": list(bundle.dropped),
+                "degraded": list(bundle.degraded),
             },
-            metrics={"tokens_est": bundle.used_tokens},
+            metrics={
+                "tokens_est": bundle.used_tokens,
+                "context_dropped": len(bundle.dropped),
+                "retrieval_elapsed_ms": retrieval.get("elapsed_ms", 0),
+            },
             reuse_hint="同一需求可直接复用 context.json 重跑 N2",
         )
 
@@ -385,14 +463,17 @@ async def run_codegen_chain(
     store: StateStore,
     model: ModelClient,
     artifacts: ArtifactStore,
+    retriever: Retriever | None = None,
 ) -> ChainRun:
     """顺序执行 N1/N2/N6。
 
+    第六步起 N1 可注入真实检索；`retriever=None` 时回退第四步的写死上下文，
+    单元测试与离线兜底都走这条路径。
     幂等保护：三个节点都已 NodeCompleted 时直接返回，不重复写事件。
     失败重试由 NodeExecutor 负责；这里只负责规划事件与最终视图。
     """
     nodes: list[CodegenNode] = [
-        N1Assemble(artifacts),
+        N1Assemble(artifacts, retriever),
         N2Generate(model, artifacts),
         N6Deliver(artifacts),
     ]
@@ -426,6 +507,7 @@ async def run_codegen_chain(
         trace_id=view.trace_id,
         title=view.title,
         requirement=view.requirement,
+        project_id=view.project_id,
     )
     records = await NodeExecutor(store, chain_id=CODEGEN_CHAIN).run(task_id, nodes, state)
     final_view = await store.replay(task_id)

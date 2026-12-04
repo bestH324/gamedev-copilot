@@ -13,6 +13,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -22,7 +23,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -140,3 +141,74 @@ class TaskEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
+
+
+class CodeFile(Base):
+    """代码索引：文件与 sha（第 15.2.3 章 `code_files`）。
+
+    Demo 只索引目标语言一种（C#），`sha` 用于判断索引是否过期；
+    重索引按项目整体替换，不做增量（第 16.1 章"实现可以糙"）。
+    """
+
+    __tablename__ = "code_files"
+    __table_args__ = (
+        UniqueConstraint("project_id", "path", name="uq_code_files_project_path"),
+        Index("idx_code_files_project", "project_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    project_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    lang: Mapped[str] = mapped_column(Text, nullable=False)
+    sha: Mapped[str] = mapped_column(Text, nullable=False)
+    is_generated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+
+
+class CodeSymbol(Base):
+    """代码索引：符号表（第 15.2.3 章 `code_symbols`）。
+
+    `fqn` 是 `命名空间.类.成员` 全限定名，N1 装配与 N2 的 symbol_contract
+    都以它对齐；`start_line` / `end_line` 为 1-based，用于回读片段正文。
+    """
+
+    __tablename__ = "code_symbols"
+    __table_args__ = (
+        Index(
+            "idx_symbols_fqn",
+            "fqn",
+            postgresql_ops={"fqn": "text_pattern_ops"},
+        ),
+        Index("idx_symbols_file", "file_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    file_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("code_files.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    fqn: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    signature: Mapped[str | None] = mapped_column(Text, nullable=True)
+    docstring: Mapped[str | None] = mapped_column(Text, nullable=True)
+    modifiers: Mapped[list[str] | None] = mapped_column(ARRAY(Text), nullable=True)
+    start_line: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    end_line: Mapped[int | None] = mapped_column(Integer, nullable=True)

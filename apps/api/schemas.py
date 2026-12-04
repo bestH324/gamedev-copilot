@@ -97,3 +97,87 @@ class CommandResponse(BaseModel):
     accepted: bool
     rev: int
     event_id: UUID
+
+
+class RetrievalOverrides(BaseModel):
+    """第 10.5.3 章 QueryBundle 的入口覆盖项；Demo 只开 query / top_k。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    query: str | None = Field(default=None, max_length=8000)
+    top_k: int | None = Field(default=None, ge=1, le=50)
+
+
+class RetrievalBudget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tokens: int | None = Field(default=None, ge=32, le=100_000)
+    deadline_ms: int | None = Field(default=None, ge=1, le=60_000)
+
+
+class RetrieveRequest(BaseModel):
+    """`POST /v1/retrieve` 入参（第 15.5.3 章）；除 task_id 外都可省略。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    req_id: str | None = Field(default=None, max_length=100)
+    task_id: UUID
+    node: str = Field(default="N1", min_length=1, max_length=20)
+    preset_id: str | None = Field(default="retrieval.codegen.n1", max_length=100)
+    preset_version: str | None = Field(default="v1", max_length=20)
+    consume_kind: str = Field(default="code_snippet", max_length=50)
+    overrides: RetrievalOverrides = Field(default_factory=RetrievalOverrides)
+    version_context: dict[str, Any] = Field(default_factory=dict)
+    budget: RetrievalBudget = Field(default_factory=RetrievalBudget)
+    policy: dict[str, Any] = Field(default_factory=dict)
+    auth: dict[str, Any] = Field(default_factory=dict)
+
+
+class RetrievalFragmentPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str
+    path: str | None = None
+    symbol: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+    priority: Literal["P0", "P1", "P2", "P3"]
+    tokens_est: int
+    trimmed: bool = False
+
+
+class RetrievalFragment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    frag_id: str
+    consume_kind: str
+    payload: RetrievalFragmentPayload
+    sources: list[str] = Field(default_factory=list)
+    score: float
+    scope: str = "project"
+    trust: str = "code"
+
+
+class DroppedFragment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    frag_id: str
+    reason: str
+    priority: str | None = None
+    symbol: str | None = None
+    score: float | None = None
+    tokens_est: int | None = None
+
+
+class RetrieveResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    req_id: str
+    frag_set_id: str
+    index_ver: str | None = None
+    fragments: list[RetrievalFragment] = Field(default_factory=list)
+    dropped: list[DroppedFragment] = Field(default_factory=list)
+    stats: dict[str, Any] = Field(default_factory=dict)
+    degraded: bool = False
+    degraded_reason: str | None = None
+    elapsed_ms: int = 0

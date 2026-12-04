@@ -3,17 +3,18 @@ COMPOSE ?= docker compose
 
 .DEFAULT_GOAL := help
 
-.PHONY: help up down logs install migrate seed api run-task model-stub test test-int lint
+.PHONY: help up down logs install migrate seed api run-task model-stub index test test-int lint
 
 help:
 	@echo "make up         起本地依赖（PG16）"
 	@echo "make down       停本地依赖"
 	@echo "make install    安装项目与开发依赖（含 gdc 命令）"
 	@echo "make migrate    执行数据库迁移"
-	@echo "make seed       种子数据（demo 项目 + demo 目标仓库）"
+	@echo "make seed       种子数据（demo 项目 + demo 目标仓库 + 代码索引）"
 	@echo "make api        起 API（带热重载）"
 	@echo "make run-task   顺序跑 N1/N2/N6：make run-task ID=<task_id>"
 	@echo "make model-stub 起本地 OpenAI 兼容网关（离线联调真实 HTTP 路径）"
+	@echo "make index      tree-sitter 重建代码索引（第六步）"
 	@echo "make test       跑单元测试（不需要数据库）"
 	@echo "make test-int   跑集成测试（需要本地 PG）"
 	@echo "make lint       ruff + mypy"
@@ -44,6 +45,9 @@ run-task:
 
 model-stub:
 	$(PY) scripts/dev_openai_stub.py
+
+index:
+	$(PY) -m cli.main index build
 
 test:
 	$(PY) -m pytest

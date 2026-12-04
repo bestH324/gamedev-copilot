@@ -1,7 +1,20 @@
-"""API 依赖：路由只拿到 StateStore 入口，测试可整体替换。"""
+"""API 依赖：路由只拿到 StateStore / Retriever 入口，测试可整体替换。"""
 
+from core.indexer import DbCodeIndexer
+from core.retrieval import Retriever
 from core.statestore import StateStore
+from shared.settings import get_settings
 
 
 def get_state_store() -> StateStore:
     return StateStore()
+
+
+def get_retriever() -> Retriever:
+    settings = get_settings()
+    return Retriever(
+        DbCodeIndexer(max_file_bytes=settings.index_max_file_bytes),
+        settings.demo_repo_dir,
+        budget_tokens=settings.context_budget_tokens,
+        top_k=settings.retrieval_top_k,
+    )

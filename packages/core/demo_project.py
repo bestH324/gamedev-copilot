@@ -1,7 +1,8 @@
-"""Demo 目标仓库：一份最小 Unity 风格代码，供 N1 写死上下文与补丁演示。
+"""Demo 目标仓库：一份最小 Unity 风格代码，供演示与检索兜底使用。
 
-第四步不接检索，N1 的上下文直接取自这里的常量；`scripts/seed.py` 用同一份
-常量初始化 `data/demo-repo`，保证 MockModel 的补丁能真的 `git apply`。
+`scripts/seed.py` 用这里的常量初始化 `data/demo-repo`，保证 MockModel 的补丁
+能真的 `git apply`。第六步起 N1 默认走 tree-sitter 检索；检索不可用时回退到
+这里的常量上下文（`build_demo_context`），保证离线演示仍能跑完。
 真实仓库永远不在 Demo 的写入范围内（第 16.3 章铁律）。
 """
 

@@ -18,6 +18,9 @@ dependencies = [
   "pydantic-settings>=2.6,<3.0",
   "httpx>=0.27,<1.0",
   "jsonschema>=4.23,<5.0",
+  # 代码索引（第六步）：语言包 ABI 15 需要 tree-sitter >= 0.25，两个版本一起锁
+  "tree-sitter>=0.25,<0.26",
+  "tree-sitter-c-sharp>=0.23,<0.24",
 ]
 
 [project.optional-dependencies]

@@ -32,6 +32,7 @@ class ChainState:
     trace_id: str
     title: str
     requirement: str
+    project_id: UUID | None = None
     context: ContextBundle | None = None
     generation: GenerationResult | None = None
     patch: str | None = None

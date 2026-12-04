@@ -14,7 +14,8 @@
 | 3 | 事件与状态回放：StateStore / 创建与详情接口 / 幂等 / 乐观锁 | ✅ |
 | 4 | 跑通一个节点：ModelClient/MockModel + N1/N2/N6 + 执行器 + CLI | ✅ |
 | 5 | 接真实模型：OpenAI 兼容网关 + JSON Schema 校验 + 重试 + token/耗时 | ✅ |
-| 6–11 | 检索 / 评审 / 提交 / 界面 / 指标 / 一键演示 | ⬜ |
+| 6 | 检索与上下文装配：tree-sitter 索引 + 符号/关键词两路 + RRF + P0–P3 预算裁剪 | ✅ |
+| 7–11 | 评审 / 提交 / 界面 / 指标 / 一键演示 | ⬜ |
 
 ## 目录结构
 
@@ -26,12 +27,13 @@ gdc/
 ├─ packages/
 │  ├─ shared/            配置、日志、枚举（enums.py 是枚举单一来源）
 │  ├─ core/              DB 模型、StateStore、ModelClient / ArtifactStore、diff 工具
+│  │                     code_parser.py（tree-sitter C#）、indexer.py、retrieval.py
 │  └─ chain/             C-Code 链路：N1/N2/N6 + 节点执行器
-├─ migrations/           Alembic；versions/ 下有首个迁移
-├─ scripts/seed.py       种子：demo 项目 + data/demo-repo
+├─ migrations/           Alembic；versions/ 下有表结构迁移
+├─ scripts/seed.py       种子：demo 项目 + data/demo-repo + 代码索引
 ├─ scripts/dev_openai_stub.py  本地 OpenAI 兼容网关（仅离线联调）
 ├─ tests/unit/           不需要数据库的单元测试
-├─ tests/integration/    需要本地 PG 的迁移、约束、StateStore 与链路测试
+├─ tests/integration/    需要本地 PG 的迁移、约束、StateStore、链路与检索测试
 ├─ alembic.ini
 ├─ docker-compose.yml    只起 PG16
 ├─ pyproject.toml
@@ -47,9 +49,13 @@ gdc/
 | `projects` | 项目（= 记忆 M1 作用域） | `key` 唯一；`engine` CHECK |
 | `tasks` | 任务主表 | `state` / `level` CHECK（值来自枚举）；`trace_id` 唯一；`rev` 乐观锁 |
 | `task_events` | 事件日志（唯一事实源） | `(task_id, rev)` 唯一；`idempotency_key` 唯一；`base_rev` 乐观锁 |
+| `code_files` | 代码索引：文件与 sha | `(project_id, path)` 唯一；项目删除级联 |
+| `code_symbols` | 代码索引：符号表 | `fqn` 前缀索引；文件删除级联 |
 
 Demo 单用户，`teams` 表不建：`projects.team_id` 先留字段、不建外键（ADR-88）。
 枚举值在 `packages/shared/enums.py`，DB 侧是 `text + CHECK`，不建 PG enum 类型。
+`code_*` 表对应第 15.2.3 章的代码索引；Demo 只建两路召回用得到的 `code_files` /
+`code_symbols`，向量表与 `code_edges` 留到接 R2/R3 时再加。
 
 ## 快速开始
 
@@ -67,9 +73,9 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 
-# 4. 建表 + 种子（同时创建 data/demo-repo 目标仓库）
+# 4. 建表 + 种子（创建 data/demo-repo 目标仓库，并建一份代码索引）
 alembic upgrade head
-python scripts/seed.py             # 打印 project_id 与 demo-repo 路径
+python scripts/seed.py             # 打印 project_id、demo-repo 路径与索引版本
 
 # 5. 起 API
 python -m uvicorn api.main:app --reload \
@@ -104,12 +110,22 @@ gdc task run <task_id>
 输出示例：
 
 ```
-✓ N1 上下文装配与指令化  1ms  attempt=1
-✓ N2 定向生成  118ms  attempt=1  tokens=1234/567
-    生成 1 个文件（+2/-1），模型 gpt-4.1（1 次尝试，115ms）
-✓ N6 交付封装  1ms  attempt=1  patch.diff 已落盘
-状态 RUNNING（代码链路完成；提交与 PR 在第八步）
+✓ N1 上下文装配与指令化  13ms  attempt=1
+    装配 4 段上下文（P0 3 / P1 1 / P2 0），裁剪 1 段
+    预算 129 tok，裁剪 1 段，检索 12ms
+✓ N2 定向生成  110ms  attempt=1  tokens=332/355
+    生成 1 个文件（+2/-1），模型 gdc-mock-codegen-v1（1 次尝试，0ms）
+✓ N6 交付封装  1ms  attempt=1
+    交付 1 个文件（+2/-1），patch.diff 已落盘
+状态    RUNNING（代码链路完成；提交与 PR 在第八步）
+上下文  F:\mi\project\gdc\data\artifacts\<task_id>\context.json
+patch   F:\mi\project\gdc\data\artifacts\<task_id>\patch.diff
+验证    cd data/demo-repo && git apply --check ..\artifacts\<task_id>\patch.diff
 ```
+
+> N1 的"裁剪 1 段"来自第六步的 P0–P3 预算（默认 140 tok）：候选
+> `UpdateCooldown` 优先级 P1、放不下，被记录进 `dropped`；细节见
+> [检索与上下文装配（第六步）](#检索与上下文装配第六步)。
 
 产物（`./data/artifacts/{task_id}/`）：
 
@@ -209,15 +225,160 @@ gdc task run <task_id>
 > stub 只用于验证协议、校验、重试与回退，不代表真实模型的生成质量。
 > 换成真实网关时只改 `GDC_MODEL_GATEWAY_URL / GDC_MODEL_DEFAULT / GDC_MODEL_API_KEY`。
 
+## 检索与上下文装配（第六步）
+
+目标：给定一句需求，N1 能从目标仓库召回目标符号，按 P0–P3 装进预算；
+节点事件与 `context.json` 能回答"用了哪几段、裁了哪几段、为什么"。
+
+链路位置：
+
+```
+gdc index build ──► code_files / code_symbols（tree-sitter 解析 C#）
+POST /v1/retrieve ─┐
+gdc task run       ├─► R1 符号精确 + R5 关键词 → RRF 融合 → P0–P3 裁剪
+N1 装配            ┘        └─► context.json + NodeCompleted.facts
+```
+
+### 建索引
+
+`python scripts/seed.py` 会顺手建一次索引；也可以显式重建：
+
+```bash
+gdc index build                      # 文件 sha 没变就跳过
+gdc index build --force              # 强制重建
+gdc index build --root ../my-repo --project-id <uuid>   # 换仓库（Demo 不推荐）
+# 或：make index
+```
+
+输出示例：
+
+```
+项目    7e0aa343-cb30-4f41-a799-43c33f00d9d2
+仓库    F:\mi\project\gdc\data\demo-repo
+结果    未变化（sha 一致，跳过）  文件=1 符号=4  索引版本=iv_02fc732c  耗时=6ms
+```
+
+索引口径（第 15.2.3 章）：`fqn = 命名空间.类型.成员`，`start_line` / `end_line`
+为 1-based 闭区间；Demo 只索引 `.cs`，跳过 `.git` / `bin` / `obj` / `Library` 等目录。
+索引只读目标仓库，不写用户代码。
+
+### 两路召回与融合
+
+- **R1 符号精确**：显式标识符（`Battle.Skill.CoolDown`）与中文术语映射后的
+  符号查询，按 `fqn` / 名称 / 前缀分级打分；
+- **R5 关键词**：在符号名、签名、docstring 与符号正文里做词项覆盖 + 词频；
+- 两路各自排名后用 RRF 融合：`score = Σ w × 1/(60 + rank)`，R1 权重 1.0、
+  R5 权重 0.6，归一化到 0–1；不直接相加（第 10.5.5 章）。
+- 中文 → 检索词走内置术语表（`term_map:project` 的 Demo 兜底）：
+  `技能 → skill`、`冷却 → cooldown`、`剩余时间 → remaining` 等。
+
+### N1 装配与预算裁剪
+
+```bash
+gdc task run <task_id>
+```
+
+```
+✓ N1 上下文装配与指令化  13ms  attempt=1
+    装配 4 段上下文（P0 3 / P1 1 / P2 0），裁剪 1 段
+    预算 129 tok，裁剪 1 段，检索 12ms
+```
+
+- **P0 永不裁**：需求原文、目标类型骨架、目标符号本体；
+- **P1 只引用化**：装不下时保留一行引用，不硬删；
+- **P2 / P3 可丢**：先丢低优先级、再丢低分；
+- 每次装配把 `used` / `dropped` / `degraded` 写进 `NodeCompleted.facts`，
+  同时落 `context.json`。裁剪记录包含 `frag_id`、`priority`、`source`、
+  `score`、`tokens_est` 与 `reason`（`budget` / `top_k`）。
+
+想稳定看到裁剪，把预算调小：
+
+```powershell
+$env:GDC_CONTEXT_BUDGET_TOKENS="120"
+gdc task run <task_id>      # P1 方法/属性会被引用化或丢弃，事件里能看到原因
+```
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `GDC_RETRIEVAL_ENABLED` | `true` | 关掉后 N1 回退第四步的写死上下文 |
+| `GDC_RETRIEVAL_TOP_K` | `8` | 融合后最多带几个候选片段 |
+| `GDC_CONTEXT_BUDGET_TOKENS` | `140` | 片段预算（不含模型输出预留） |
+| `GDC_INDEX_MAX_FILE_BYTES` | `512000` | 单文件索引上限 |
+
+检索不可用（仓库没起、索引为空、没有命中目标符号）时 **N1 不阻断链路**：
+回退写死上下文，并在事件 `retrieval.fallback` / `fallback_reason` 里明确标记。
+
+### `POST /v1/retrieve`
+
+```bash
+curl -X POST http://127.0.0.1:8080/v1/retrieve \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "task_id": "<task_id>",
+    "node": "N1",
+    "overrides": { "query": "技能冷却负值导致的空引用" },
+    "budget": { "tokens": 140 }
+  }'
+```
+
+> Windows PowerShell 直接传中文容易按控制台编码发送；用 Python `httpx` /
+> `requests` 的 `json=`，或先把 JSON 存成 UTF-8 文件再用 `curl --data-binary @file`。
+
+返回（节选）：
+
+```json
+{
+  "req_id": "rq_51428c8c1d",
+  "frag_set_id": "fs_63c0967958",
+  "index_ver": "iv_02fc732c",
+  "fragments": [
+    { "frag_id": "fr_req", "consume_kind": "requirement",
+      "payload": { "priority": "P0", "symbol": null },
+      "sources": ["task"], "score": 1.0, "scope": "task", "trust": "code" },
+    { "frag_id": "fr_7b45a177", "consume_kind": "code_snippet",
+      "payload": { "priority": "P0", "symbol": "Battle.Skill",
+                   "path": "Assets/Scripts/Battle/Skill.cs", "start_line": 5, "end_line": 15 },
+      "sources": ["R1", "R5"], "score": 0.9836, "scope": "project", "trust": "code" }
+  ],
+  "dropped": [
+    { "frag_id": "fr_cb42d772", "reason": "budget", "priority": "P1",
+      "symbol": "Battle.Skill.UpdateCooldown", "tokens_est": 41 }
+  ],
+  "stats": { "routes": { "R1": 4, "R5": 4 }, "candidates": 4,
+             "budget_tokens": 140, "used_tokens": 129 },
+  "degraded": true,
+  "elapsed_ms": 8
+}
+```
+
+`stats.routes` 是两路各自候选数；`degraded` 为真表示发生过预算裁剪/引用化
+（`dropped` 里能看到具体是谁）。`frag_id` 由 `项目 + 路径 + fqn + 行号` 生成，
+同一份代码重复检索稳定不变。
+
+### 实现与版本
+
+| 文件 | 内容 |
+|---|---|
+| `packages/core/code_parser.py` | tree-sitter C# 解析：文件 → 符号（fqn / 行号 / docstring） |
+| `packages/core/indexer.py` | `Indexer` 抽象 + `DbCodeIndexer`（整项目重建，sha 未变则跳过） |
+| `packages/core/retrieval.py` | QueryBundle、R1/R5、RRF、P0–P3 预算、`Retriever` |
+| `apps/api/routers/retrieve.py` | `POST /v1/retrieve` |
+| `packages/chain/codegen.py` | N1 注入 `Retriever`，记录 used / dropped |
+
+版本说明：设计文档第 2.8 章要求 tree-sitter 锁 0.23.x，但
+`tree-sitter-c-sharp 0.23.5` 的语言 ABI 是 15，必须配 `tree-sitter >= 0.25`。
+因此 `pyproject.toml` 锁的是 **tree-sitter 0.25.2 + grammar 0.23.5** 这一对，
+升级仍按 O3（影子 + 全量回归）走，不能随手 `-U`。
+
 ## 抽象与开关
 
-第 16.1 章要求四个抽象先定下来，当前已落两个：
+第 16.1 章要求四个抽象先定下来，当前已落三个：
 
 | 抽象 | 位置 | Demo 实现 | 后续替换 |
 |---|---|---|---|
 | `ModelClient` | `packages/core/model_client.py` | `MockModel` / `OpenAICompatibleModel` + 回退包装 | 多模型网关 |
 | `ArtifactStore` | `packages/core/artifacts.py` | `LocalArtifactStore`，落 `./data/artifacts` | MinIO / 对象存储 |
-| `Indexer` | 第六步 | — | tree-sitter + 两路召回 |
+| `Indexer` | `packages/core/indexer.py` | `DbCodeIndexer`：tree-sitter C# + `code_files` / `code_symbols` | 向量索引、多语言、增量 |
 | `Notifier` | 第九步 | — | SSE / 轮询 |
 
 `GDC_MODEL_MOCK=true`（默认）走 Mock；设为 false 时必须配置网关。网关不可达
@@ -234,13 +395,16 @@ gdc task run <task_id>
 | POST | `/v1/tasks` | 建任务：写 `tasks` + `TaskCreated`；带 `Idempotency-Key` 可重放 |
 | GET | `/v1/tasks/{id}` | 任务详情：读事件流重放出 `state` / `rev` |
 | POST | `/v1/tasks/{id}/commands` | 通用命令；当前只开 `UpdateTaskContext`，带 `base_rev` 乐观锁 |
+| POST | `/v1/retrieve` | 统一检索入口：两路召回 + RRF + P0–P3 裁剪，返回 `frag_id` / `score` / `sources` |
 
 CLI：
 
 | 命令 | 说明 |
 |---|---|
-| `gdc task run <task_id>` | 顺序执行 N1/N2/N6，写事件与产物 |
+| `gdc task run <task_id>` | 顺序执行 N1/N2/N6，写事件与产物（N1 走检索） |
+| `gdc index build [--force] [--root PATH]` | tree-sitter 重建项目索引；sha 未变自动跳过 |
 | `make run-task ID=<task_id>` | 同上（需要 make） |
+| `make index` | 同上（需要 make） |
 | `make model-stub` | 起本地 OpenAI 兼容网关，离线联调真实 HTTP 路径 |
 
 `/docs` 是自动生成的 OpenAPI 页面，契约与实现同源。
@@ -262,18 +426,25 @@ GET  /v1/tasks ──► 按 rev 折叠事件流 → state / context / rev / eve
 
 ```bash
 alembic upgrade head     # 建/升级表
-alembic downgrade -1     # 回退一步（首个迁移支持 downgrade base）
+alembic downgrade -1     # 回退一步（每个迁移都支持 downgrade）
 alembic current          # 当前版本
 ```
+
+当前两个迁移：`projects / tasks / task_events`，以及第六步的
+`code_files / code_symbols`。
 
 ## 测试
 
 ```bash
 pytest                 # 单元测试，不需要数据库
-pytest -m integration  # 集成测试：重建 gdc_test、跑迁移、StateStore 与 N1/N2/N6 全链路
+pytest -m integration  # 集成测试：重建 gdc_test、跑迁移、StateStore、链路、索引与检索
 ruff check .           # 静态检查
 mypy apps packages
 ```
+
+单元测试覆盖：解析器符号口径、Query 改写、RRF/预算裁剪、`POST /v1/retrieve` 契约。
+集成测试覆盖：索引幂等与重建、N1 真实检索装配（used / dropped 落事件）、
+检索不可用时的回退。
 
 集成测试默认不跑（`addopts` 里排除了 `integration` 标记）；
 可用 `GDC_TEST_PG_DSN` 指向别的测试库，测试会先 drop 再 create。

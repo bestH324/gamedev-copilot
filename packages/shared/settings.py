@@ -37,6 +37,15 @@ class Settings(BaseSettings):
     # Demo 目标仓库：只接收 patch，不碰真实仓库（第 16.3 章）
     demo_repo_dir: Path = Path("./data/demo-repo")
 
+    # 检索与上下文预算（第六步）：Demo 只做符号 + 关键词两路
+    retrieval_enabled: bool = True
+    # 融合后最多带几个候选片段进装配；N1 场景配额见 10.5.7
+    retrieval_top_k: int = Field(default=8, ge=1, le=50)
+    # 片段预算（不含输出预留）；装不下按 P3 → P2 → P1 裁剪并记录
+    context_budget_tokens: int = Field(default=140, ge=32)
+    # 单文件索引上限，挡住资源/日志等大文件
+    index_max_file_bytes: int = Field(default=512_000, ge=1024)
+
     # 模型：Demo 默认 Mock，真实模型是可选展示路径（ADR-89）
     model_mock: bool = True
     # OpenAI 兼容网关，填到 /v1 为止；代码会拼 /chat/completions

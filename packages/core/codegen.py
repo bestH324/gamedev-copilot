@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from core.artifacts import ArtifactRef
 
-Priority = Literal["P0", "P1", "P2"]
+Priority = Literal["P0", "P1", "P2", "P3"]
 
 
 class ContextFragment(BaseModel):
@@ -24,6 +24,15 @@ class ContextFragment(BaseModel):
     source: str
     content: str
     tokens_est: int = 0
+    # 第六步：检索来源与分数，节点详情据此回答"为什么用这段"
+    score: float = 0.0
+    sources: list[str] = Field(default_factory=list)
+    symbol: str | None = None
+    path: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+    # P1 预算不足时只保留引用，不硬删（第 10.3.4 章）
+    trimmed: bool = False
 
 
 class StructuredInstruction(BaseModel):
@@ -48,9 +57,14 @@ class ContextBundle(BaseModel):
     budget_tokens: int = 8000
     used_tokens: int = 0
     dropped: list[dict[str, Any]] = Field(default_factory=list)
+    # 引用化 / P0 溢出等"没有硬删但已降级"的记录
+    degraded: list[dict[str, Any]] = Field(default_factory=list)
+    truncated: bool = False
+    index_ver: str | None = None
+    retrieval: dict[str, Any] = Field(default_factory=dict)
 
     def prompt(self) -> str:
-        """把结构化指令与片段拼成模型输入；真实预算裁剪在第六步接入。"""
+        """把结构化指令与片段拼成模型输入；预算裁剪在 N1 装配时已完成。"""
         parts = [
             f"## 目标\n{self.instruction.goal}",
             "## 约束\n" + "\n".join(f"- {item}" for item in self.instruction.constraints),
