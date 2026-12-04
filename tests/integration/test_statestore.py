@@ -252,6 +252,8 @@ async def test_missing_task_and_project_raise(
     with pytest.raises(TaskNotFound):
         await store.replay(missing)
     with pytest.raises(TaskNotFound):
+        await store.events(missing)
+    with pytest.raises(TaskNotFound):
         await store.append(missing, EventType.NODE_STARTED, {"node": "N1"})
     with pytest.raises(ProjectNotFound):
         await store.create_task(_spec(str(uuid4()), "项目不存在"))

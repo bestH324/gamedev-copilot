@@ -3,15 +3,16 @@ COMPOSE ?= docker compose
 
 .DEFAULT_GOAL := help
 
-.PHONY: help up down logs install migrate seed api test test-int lint
+.PHONY: help up down logs install migrate seed api run-task test test-int lint
 
 help:
 	@echo "make up         起本地依赖（PG16）"
 	@echo "make down       停本地依赖"
-	@echo "make install    安装项目与开发依赖"
+	@echo "make install    安装项目与开发依赖（含 gdc 命令）"
 	@echo "make migrate    执行数据库迁移"
-	@echo "make seed       种子数据（demo 项目）"
+	@echo "make seed       种子数据（demo 项目 + demo 目标仓库）"
 	@echo "make api        起 API（带热重载）"
+	@echo "make run-task   顺序跑 N1/N2/N6：make run-task ID=<task_id>"
 	@echo "make test       跑单元测试（不需要数据库）"
 	@echo "make test-int   跑集成测试（需要本地 PG）"
 	@echo "make lint       ruff + mypy"
@@ -36,6 +37,9 @@ seed:
 
 api:
 	$(PY) -m uvicorn api.main:app --reload --loop shared.eventloop:selector_loop_factory --host $${GDC_API_HOST:-127.0.0.1} --port $${GDC_API_PORT:-8080}
+
+run-task:
+	$(PY) -m cli.main task run $(ID)
 
 test:
 	$(PY) -m pytest

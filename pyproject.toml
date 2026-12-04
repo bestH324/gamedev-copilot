@@ -27,12 +27,15 @@ dev = [
   "mypy>=1.13,<2.0",
 ]
 
+[project.scripts]
+gdc = "cli.main:main"
+
 [tool.hatch.build.targets.wheel]
-packages = ["apps/api", "packages/shared", "packages/core"]
+packages = ["apps/api", "apps/cli", "packages/shared", "packages/core", "packages/chain"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["apps/api", "packages"]
+pythonpath = ["apps", "apps/api", "packages"]
 asyncio_mode = "auto"
 addopts = "-q -m 'not integration'"
 markers = [

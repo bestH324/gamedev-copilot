@@ -1,11 +1,16 @@
-"""事件 payload 模型：写入前校验，保证事件是结构化事实而非自由文本。"""
+"""事件 payload 模型：写入前校验，保证事件是结构化事实而非自由文本。
+
+第四步新增节点生命周期与规划事件；字段按第 5.4 章与第 6 章节点产物口径，
+`chain_id` / `node_id` / `attempt` 仍在事件列上，payload 里保留可读副本。
+"""
 
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
-from shared.enums import EventType, TaskLevel
+from core.artifacts import ArtifactRef
+from shared.enums import EventType, NodeStatus, TaskLevel
 
 
 class TaskCreatedPayload(BaseModel):
@@ -26,9 +31,49 @@ class TaskContextUpdatedPayload(BaseModel):
     patch: dict[str, Any]
 
 
+class PlanGeneratedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    nodes: list[str] = Field(min_length=1)
+    chain_id: str | None = None
+
+
+class NodeStartedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node: str = Field(min_length=1)
+    title: str = ""
+
+
+class NodeCompletedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node: str = Field(min_length=1)
+    status: NodeStatus = NodeStatus.SUCCEEDED
+    summary: str = Field(max_length=2000)
+    artifacts: list[ArtifactRef] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
+    facts: dict[str, Any] = Field(default_factory=dict)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    reuse_hint: str | None = None
+
+
+class NodeFailedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node: str = Field(min_length=1)
+    error_class: str
+    message: str = Field(max_length=2000)
+    retryable: bool = True
+
+
 _PAYLOAD_MODELS: dict[EventType, type[BaseModel]] = {
     EventType.TASK_CREATED: TaskCreatedPayload,
     EventType.TASK_CONTEXT_UPDATED: TaskContextUpdatedPayload,
+    EventType.PLAN_GENERATED: PlanGeneratedPayload,
+    EventType.NODE_STARTED: NodeStartedPayload,
+    EventType.NODE_COMPLETED: NodeCompletedPayload,
+    EventType.NODE_FAILED: NodeFailedPayload,
 }
 
 

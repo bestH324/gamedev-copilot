@@ -212,6 +212,22 @@ class StateStore:
         async with self._session_factory() as session:
             return await self._replay_in(session, task_id, at_rev)
 
+    async def events(self, task_id: UUID, *, after_rev: int = 0) -> list[EventView]:
+        """按 rev 升序读取事件流；给节点执行器判断"哪些节点已完成"。"""
+        async with self._session_factory() as session:
+            rows = (
+                await session.scalars(
+                    select(TaskEvent)
+                    .where(TaskEvent.task_id == task_id, TaskEvent.rev > after_rev)
+                    .order_by(TaskEvent.rev)
+                )
+            ).all()
+            if not rows and after_rev == 0:
+                exists = await session.scalar(select(Task.id).where(Task.id == task_id))
+                if exists is None:
+                    raise TaskNotFound(task_id)
+            return [self._to_event_view(row) for row in rows]
+
     async def _replay_in(
         self,
         session: AsyncSession,

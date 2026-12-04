@@ -33,6 +33,8 @@ class Settings(BaseSettings):
 
     # 产物：本地目录替代 MinIO（第 16 章）
     artifacts_dir: Path = Path("./data/artifacts")
+    # Demo 目标仓库：只接收 patch，不碰真实仓库（第 16.3 章）
+    demo_repo_dir: Path = Path("./data/demo-repo")
 
     # 模型：Demo 默认 Mock，真实模型是可选展示路径（ADR-89）
     model_mock: bool = True

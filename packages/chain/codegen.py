@@ -1,0 +1,432 @@
+"""C-Code 链路（第 6 章）：N1 装配 → N2 生成 → N6 交付。
+
+第四步只做三个节点，上下文写死、模型固定 Mock：
+- N1 产出 `context.json`，落 P0–P2 片段与结构化指令；
+- N2 调 `ModelClient`，校验 JSON 契约与补丁可应用，落 `generation.json`；
+- N6 落 `patch.diff` 与 `delivery.json`。
+节点流程之外不写数据库；事件由执行器统一追加。
+"""
+
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID, uuid4
+
+from chain.executor import NodeExecutor, NodeRunRecord
+from chain.state import ChainState, CodegenNode, NodeInputError, NodeOutputError
+from core.artifacts import ArtifactStore
+from core.codegen import (
+    CodeDeliveryPackage,
+    ContextBundle,
+    ContextFragment,
+    DeliveryPatchInfo,
+    GenerationResult,
+    NodeProduct,
+    StructuredInstruction,
+)
+from core.demo_project import DEMO_FILES, DEMO_SKILL_BUGGY, DEMO_SKILL_PATH
+from core.model_client import ModelClient, ModelRequest, ModelResponse
+from core.patch import PatchStats, check_patch_applies, normalize_diff, summarize_diff
+from core.replay import EventView
+from core.statestore import StateStore
+from shared.enums import EventType, TaskState
+
+CODEGEN_CHAIN = "chain.codegen"
+NODE_IDS = ("N1", "N2", "N6")
+PATCH_ARTIFACT = "patch.diff"
+
+CODEGEN_SYSTEM_PROMPT = (
+    "你是游戏项目的代码生成 Agent。只输出符合给定 JSON Schema 的 JSON，"
+    "不要 Markdown 围栏。patch 必须是 git 可应用的统一 diff；"
+    "无法确认的假设必须写进 assumptions。"
+)
+
+
+@dataclass(frozen=True)
+class ChainRun:
+    task_id: UUID
+    trace_id: str
+    state: TaskState
+    nodes: tuple[NodeRunRecord, ...]
+    patch_ref: str | None
+    skipped: bool = False
+
+
+def _estimate_tokens(text: str) -> int:
+    return max(1, len(text) // 3)
+
+
+def build_demo_context(state: ChainState) -> ContextBundle:
+    """第四步写死上下文；第六步换成真实检索，接口不变。"""
+    fragments = [
+        ContextFragment(
+            frag_id="C1",
+            priority="P0",
+            kind="requirement",
+            source=f"task://{state.task_id}",
+            content=f"{state.title}\n{state.requirement}",
+        ),
+        ContextFragment(
+            frag_id="C2",
+            priority="P0",
+            kind="code_skeleton",
+            source=f"repo://{DEMO_SKILL_PATH}",
+            content=DEMO_SKILL_BUGGY,
+        ),
+        ContextFragment(
+            frag_id="C3",
+            priority="P0",
+            kind="config_column",
+            source="config://skill.xlsx#coolDown",
+            content=(
+                "SkillConfig.coolDown 为 int，默认 0，运行期允许为负值；"
+                "修复必须在读取侧钳制，不得修改配置默认值。"
+            ),
+        ),
+        ContextFragment(
+            frag_id="C4",
+            priority="P1",
+            kind="dependency_api",
+            source="api://UnityEngine.Mathf",
+            content="UnityEngine.Mathf.Max(int a, int b) -> int，可用于把值钳制到下界 0。",
+        ),
+        ContextFragment(
+            frag_id="C5",
+            priority="P2",
+            kind="project_spec",
+            source="spec.csharp.v4#naming",
+            content="public 成员使用 PascalCase；局部变量使用 camelCase；不引入弃用 API。",
+        ),
+        ContextFragment(
+            frag_id="C6",
+            priority="P2",
+            kind="reference_impl",
+            source="memory://project/patterns/clamp",
+            content="项目内既有钳制写法：var next = current - delta; current = Mathf.Max(0, next);",
+        ),
+    ]
+    for fragment in fragments:
+        fragment.tokens_est = _estimate_tokens(fragment.content)
+
+    instruction = StructuredInstruction(
+        goal="修复 Skill.CoolDown 负值导致的空引用",
+        target={
+            "symbol": "Battle.Skill.CoolDown",
+            "file": DEMO_SKILL_PATH,
+            "language": "csharp",
+        },
+        constraints=[
+            "冷却值必须 ≥ 0（来源：doc://design/combat_v3#cooldown）",
+            "禁止修改配置表默认值，在运行时读取侧钳制（来源：config://skill.xlsx#coolDown）",
+            "public 成员使用 PascalCase（来源：spec.csharp.v4#naming）",
+        ],
+        acceptance=[
+            "编译通过",
+            "冷却降到 0 后不再继续减小",
+            "不引入弃用 API",
+        ],
+        refs=[fragment.frag_id for fragment in fragments],
+    )
+    return ContextBundle(
+        task_id=state.task_id,
+        goal=instruction.goal,
+        instruction=instruction,
+        fragments=fragments,
+        used_tokens=sum(fragment.tokens_est for fragment in fragments),
+    )
+
+
+class N1Assemble:
+    node_id = "N1"
+    title = "上下文装配与指令化"
+
+    def __init__(self, artifacts: ArtifactStore) -> None:
+        self._artifacts = artifacts
+
+    async def run(self, state: ChainState) -> NodeProduct:
+        if state.context is None:
+            state.context = build_demo_context(state)
+        bundle = state.context
+
+        reference = await self._artifacts.put_text(
+            state.task_id,
+            "context.json",
+            bundle.model_dump_json(indent=2),
+            kind="application/json",
+            produced_by=self.node_id,
+        )
+        by_priority: dict[str, int] = {}
+        for fragment in bundle.fragments:
+            by_priority[fragment.priority] = by_priority.get(fragment.priority, 0) + 1
+
+        return NodeProduct(
+            node=self.node_id,
+            summary=(
+                f"装配 {len(bundle.fragments)} 段上下文"
+                f"（P0 {by_priority.get('P0', 0)} / P1 {by_priority.get('P1', 0)}"
+                f" / P2 {by_priority.get('P2', 0)}）"
+            ),
+            artifacts=[reference],
+            evidence=[fragment.frag_id for fragment in bundle.fragments],
+            facts={
+                "fragments": len(bundle.fragments),
+                "by_priority": by_priority,
+                "used_tokens": bundle.used_tokens,
+                "budget_tokens": bundle.budget_tokens,
+                "dropped": len(bundle.dropped),
+            },
+            metrics={"tokens_est": bundle.used_tokens},
+            reuse_hint="同一需求可直接复用 context.json 重跑 N2",
+        )
+
+
+class N2Generate:
+    node_id = "N2"
+    title = "定向生成"
+
+    def __init__(self, model: ModelClient, artifacts: ArtifactStore) -> None:
+        self._model = model
+        self._artifacts = artifacts
+
+    async def run(self, state: ChainState) -> NodeProduct:
+        if state.context is None:
+            raise NodeInputError("N2 缺少 N1 的上下文包")
+
+        request = ModelRequest(
+            node=self.node_id,
+            system=CODEGEN_SYSTEM_PROMPT,
+            prompt=state.context.prompt(),
+            response_schema=GenerationResult.model_json_schema(),
+        )
+        response = await self._model.complete(request)
+        result = self._parse_result(response)
+        patch = normalize_diff(result.patch)
+        stats = check_patch_applies(patch, DEMO_FILES)
+
+        state.generation = result.model_copy(update={"patch": patch})
+        state.patch = patch
+
+        document = {
+            "task_id": str(state.task_id),
+            "node": self.node_id,
+            "model": response.model_name,
+            "tokens_in": response.tokens_in,
+            "tokens_out": response.tokens_out,
+            "request": {
+                "system": request.system,
+                "prompt": request.prompt,
+            },
+            "result": result.model_dump(mode="json"),
+            "patch_stats": {
+                "files": [
+                    {
+                        "path": item.path,
+                        "status": item.status,
+                        "additions": item.additions,
+                        "deletions": item.deletions,
+                    }
+                    for item in stats.files
+                ],
+                "additions": stats.additions,
+                "deletions": stats.deletions,
+            },
+        }
+        reference = await self._artifacts.put_text(
+            state.task_id,
+            "generation.json",
+            json.dumps(document, ensure_ascii=False, indent=2),
+            kind="application/json",
+            produced_by=self.node_id,
+        )
+
+        return NodeProduct(
+            node=self.node_id,
+            summary=(
+                f"生成 {len(stats.files)} 个文件（+{stats.additions}/-{stats.deletions}），"
+                f"模型 {response.model_name}"
+            ),
+            artifacts=[reference],
+            evidence=list(result.refs_used),
+            facts={
+                "model": response.model_name,
+                "files": [item.path for item in stats.files],
+                "additions": stats.additions,
+                "deletions": stats.deletions,
+                "assumptions": list(result.assumptions),
+                "symbol": result.symbol_contract.symbol,
+            },
+            metrics={
+                "tokens_in": response.tokens_in,
+                "tokens_out": response.tokens_out,
+            },
+            reuse_hint="补丁已通过 git apply --check；同模型同输入可复现",
+        )
+
+    @staticmethod
+    def _parse_result(response: ModelResponse) -> GenerationResult:
+        try:
+            data = response.structured if response.structured is not None else _loads(response.text)
+            return GenerationResult.model_validate(data)
+        except Exception as exc:  # noqa: BLE001 - 统一转成节点输出错误再重试
+            raise NodeOutputError(f"模型输出不符合契约：{exc}") from exc
+
+
+class N6Deliver:
+    node_id = "N6"
+    title = "交付封装"
+
+    def __init__(self, artifacts: ArtifactStore) -> None:
+        self._artifacts = artifacts
+
+    async def run(self, state: ChainState) -> NodeProduct:
+        if state.patch is None or state.generation is None:
+            raise NodeInputError("N6 缺少 N2 的补丁或生成结果")
+
+        stats: PatchStats = summarize_diff(state.patch)
+        patch_ref = await self._artifacts.put_text(
+            state.task_id,
+            PATCH_ARTIFACT,
+            state.patch,
+            kind="text/x-diff",
+            produced_by=self.node_id,
+        )
+        package = CodeDeliveryPackage(
+            package_id=f"cdp_{uuid4().hex[:12]}",
+            task_id=state.task_id,
+            trace_id=state.trace_id,
+            patch=DeliveryPatchInfo(
+                ref=patch_ref.ref,
+                files=len(stats.files),
+                additions=stats.additions,
+                deletions=stats.deletions,
+            ),
+            files=list(stats.paths),
+            symbol_contract=state.generation.symbol_contract,
+            assumptions=list(state.generation.assumptions),
+            reuse_hint="先在 data/demo-repo 执行 git apply --check，再决定是否应用",
+            created_at=datetime.now(UTC),
+        )
+        delivery_ref = await self._artifacts.put_text(
+            state.task_id,
+            "delivery.json",
+            package.model_dump_json(indent=2),
+            kind="application/json",
+            produced_by=self.node_id,
+        )
+        state.delivery = package
+
+        return NodeProduct(
+            node=self.node_id,
+            summary=(
+                f"交付 {len(stats.files)} 个文件（+{stats.additions}/-{stats.deletions}），"
+                f"patch.diff 已落盘"
+            ),
+            artifacts=[patch_ref, delivery_ref],
+            evidence=[patch_ref.ref, delivery_ref.ref],
+            facts={
+                "package_id": package.package_id,
+                "files": list(stats.paths),
+                "patch_ref": patch_ref.ref,
+            },
+            reuse_hint=package.reuse_hint,
+        )
+
+
+def _loads(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines)
+    value = json.loads(cleaned)
+    if not isinstance(value, dict):
+        raise NodeOutputError("模型输出必须是 JSON 对象")
+    return value
+
+
+def _completed_nodes(events: list[EventView]) -> set[str]:
+    return {
+        event.node_id
+        for event in events
+        if event.type == EventType.NODE_COMPLETED.value and event.node_id is not None
+    }
+
+
+def _has_codegen_plan(events: list[EventView]) -> bool:
+    return any(
+        event.type == EventType.PLAN_GENERATED.value
+        and event.payload.get("chain_id", CODEGEN_CHAIN) == CODEGEN_CHAIN
+        for event in events
+    )
+
+
+def _find_patch_ref(events: list[EventView]) -> str | None:
+    for event in reversed(events):
+        if event.type != EventType.NODE_COMPLETED.value or event.node_id != "N6":
+            continue
+        for artifact in event.payload.get("artifacts", []):
+            ref = str(artifact.get("ref", ""))
+            if ref.endswith(f"/{PATCH_ARTIFACT}"):
+                return ref
+    return None
+
+
+async def run_codegen_chain(
+    task_id: UUID,
+    *,
+    store: StateStore,
+    model: ModelClient,
+    artifacts: ArtifactStore,
+) -> ChainRun:
+    """顺序执行 N1/N2/N6。
+
+    幂等保护：三个节点都已 NodeCompleted 时直接返回，不重复写事件。
+    失败重试由 NodeExecutor 负责；这里只负责规划事件与最终视图。
+    """
+    nodes: list[CodegenNode] = [
+        N1Assemble(artifacts),
+        N2Generate(model, artifacts),
+        N6Deliver(artifacts),
+    ]
+    node_ids = [node.node_id for node in nodes]
+
+    view = await store.replay(task_id)
+    events = await store.events(task_id)
+
+    if set(node_ids) <= _completed_nodes(events):
+        return ChainRun(
+            task_id=task_id,
+            trace_id=view.trace_id,
+            state=view.state,
+            nodes=(),
+            patch_ref=_find_patch_ref(events),
+            skipped=True,
+        )
+
+    if not _has_codegen_plan(events):
+        await store.append(
+            task_id,
+            EventType.PLAN_GENERATED,
+            {"chain_id": CODEGEN_CHAIN, "nodes": node_ids},
+            actor="manager",
+            chain_id=CODEGEN_CHAIN,
+        )
+
+    state = ChainState(
+        task_id=view.task_id,
+        task_no=view.task_no,
+        trace_id=view.trace_id,
+        title=view.title,
+        requirement=view.requirement,
+    )
+    records = await NodeExecutor(store, chain_id=CODEGEN_CHAIN).run(task_id, nodes, state)
+    final_view = await store.replay(task_id)
+    return ChainRun(
+        task_id=task_id,
+        trace_id=view.trace_id,
+        state=final_view.state,
+        nodes=tuple(records),
+        patch_ref=state.delivery.patch.ref if state.delivery else None,
+    )
