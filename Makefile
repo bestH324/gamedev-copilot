@@ -3,16 +3,17 @@ COMPOSE ?= docker compose
 
 .DEFAULT_GOAL := help
 
-.PHONY: help up down logs install migrate api test lint
+.PHONY: help up down logs install migrate api test test-int lint
 
 help:
-	@echo "make up       起本地依赖（PG16）"
-	@echo "make down     停本地依赖"
-	@echo "make install  安装项目与开发依赖"
-	@echo "make migrate  执行数据库迁移"
-	@echo "make api      起 API（带热重载）"
-	@echo "make test     跑单元测试"
-	@echo "make lint     ruff + mypy"
+	@echo "make up         起本地依赖（PG16）"
+	@echo "make down       停本地依赖"
+	@echo "make install    安装项目与开发依赖"
+	@echo "make migrate    执行数据库迁移"
+	@echo "make api        起 API（带热重载）"
+	@echo "make test       跑单元测试（不需要数据库）"
+	@echo "make test-int   跑集成测试（需要本地 PG）"
+	@echo "make lint       ruff + mypy"
 
 up:
 	$(COMPOSE) up -d postgres
@@ -34,6 +35,9 @@ api:
 
 test:
 	$(PY) -m pytest
+
+test-int:
+	$(PY) -m pytest -m integration
 
 lint:
 	$(PY) -m ruff check .

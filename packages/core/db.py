@@ -8,7 +8,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 
-from sqlalchemy import text
+from sqlalchemy import MetaData, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -21,9 +21,20 @@ from shared.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
+# 约束命名统一，迁移里不出现 PG 自动生成的随机名（第 15.2 章）
+NAMING_CONVENTION = {
+    "ix": "ix_%(table_name)s_%(column_0_name)s",
+    "uq": "uq_%(table_name)s_%(column_0_name)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+    "pk": "pk_%(table_name)s",
+}
+
 
 class Base(DeclarativeBase):
     """所有表模型的声明基类，Alembic 的 target_metadata 来源。"""
+
+    metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 
 _engine: AsyncEngine | None = None

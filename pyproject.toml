@@ -34,7 +34,10 @@ packages = ["apps/api", "packages/shared", "packages/core"]
 testpaths = ["tests"]
 pythonpath = ["apps/api", "packages"]
 asyncio_mode = "auto"
-addopts = "-q"
+addopts = "-q -m 'not integration'"
+markers = [
+  "integration: 需要本地 PostgreSQL（运行 pytest -m integration）",
+]
 
 [tool.ruff]
 line-length = 100
@@ -43,6 +46,10 @@ src = ["apps", "packages", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# Alembic 自动生成的迁移里，枚举 CHECK 语句常超长
+"migrations/versions/*.py" = ["E501"]
 
 [tool.mypy]
 python_version = "3.12"

@@ -1,0 +1,142 @@
+"""任务域三张表：projects / tasks / task_events（第 15.2.3 章）。
+
+约定：
+- 主键 uuid + gen_random_uuid()，时间 timestamptz + now()
+- 枚举列用 text + CHECK（值来自 shared.enums，不建 PG enum 类型）
+- 事件表是唯一事实源：rev 单调、idempotency_key 唯一、base_rev 乐观锁
+- Demo 单用户，teams 表不建；projects.team_id 先留字段不建外键（ADR-88）
+"""
+
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Text,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from core.db import Base
+from shared.enums import ProjectEngine, TaskLevel, TaskState
+
+
+def _check_in(column: str, values: tuple[str, ...]) -> str:
+    """把枚举值渲染成 CHECK 表达式，保证 DB 与 Python 同源。"""
+    allowed = ", ".join(f"'{value}'" for value in values)
+    return f"{column} IN ({allowed})"
+
+
+_PROJECT_ENGINES = tuple(engine.value for engine in ProjectEngine)
+_TASK_LEVELS = tuple(level.value for level in TaskLevel)
+_TASK_STATES = tuple(state.value for state in TaskState)
+
+
+class Project(Base):
+    __tablename__ = "projects"
+    __table_args__ = (
+        CheckConstraint(_check_in("engine", _PROJECT_ENGINES), name="engine"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    # Demo 不建 teams 表，字段先预留
+    team_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+    engine: Mapped[str] = mapped_column(Text, nullable=False)
+    engine_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    current_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+
+
+class Task(Base):
+    __tablename__ = "tasks"
+    __table_args__ = (
+        CheckConstraint(_check_in("level", _TASK_LEVELS), name="level"),
+        CheckConstraint(_check_in("state", _TASK_STATES), name="state"),
+        Index("idx_tasks_project_state", "project_id", "state"),
+        Index("idx_tasks_created_at", text("created_at DESC")),
+        Index("idx_tasks_trace", "trace_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    project_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("projects.id"), nullable=False
+    )
+    external_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    requirement: Mapped[str] = mapped_column(Text, nullable=False)
+    # 级别：L1/L2/L3；level_source 记录 rule:xxx / llm:fallback（第 4.2 章）
+    level: Mapped[str] = mapped_column(Text, nullable=False)
+    level_source: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(Text, nullable=False)
+    repo_sha: Mapped[str | None] = mapped_column(Text, nullable=True)
+    branch: Mapped[str | None] = mapped_column(Text, nullable=True)
+    engine_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    trace_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    rev: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("1")
+    )
+    created_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+
+
+class TaskEvent(Base):
+    """事件日志：唯一事实源（第 5.2 章），只追加不修改。"""
+
+    __tablename__ = "task_events"
+    __table_args__ = (
+        UniqueConstraint("task_id", "rev", name="uq_events_task_rev"),
+        UniqueConstraint("idempotency_key", name="uq_events_idem"),
+        Index("idx_events_task_time", "task_id", "created_at"),
+        Index("idx_events_type_time", "type", text("created_at DESC")),
+    )
+
+    event_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    task_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("tasks.id"), nullable=False
+    )
+    # 任务内单调递增；base_rev 是写入前期望的 rev（乐观锁）
+    rev: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    type: Mapped[str] = mapped_column(Text, nullable=False)
+    chain_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    node_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    base_rev: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    trace_id: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )

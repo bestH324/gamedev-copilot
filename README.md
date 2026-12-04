@@ -10,7 +10,7 @@
 | 步骤 | 内容 | 状态 |
 |---|---|---|
 | 1 | 起骨架：目录 / pyproject / compose / `.env.example` / `/health` | ✅ |
-| 2 | 建三张表：`projects`、`tasks`、`task_events` + 首个迁移 | ⬜ |
+| 2 | 建三张表：`projects`、`tasks`、`task_events` + 首个迁移 + 枚举 | ✅ |
 | 3 | 事件与状态回放 | ⬜ |
 | 4 | 跑通一个节点（MockModel + N1/N2/N6） | ⬜ |
 | 5–11 | 真实模型 / 检索 / 评审 / 提交 / 界面 / 指标 / 一键演示 | ⬜ |
@@ -21,10 +21,11 @@
 gdc/
 ├─ apps/api/            FastAPI 入口、路由（api.main:app）
 ├─ packages/
-│  ├─ shared/           配置、日志、枚举（本步只有配置与日志）
-│  └─ core/             数据库基座、任务模型、状态机（本步只有 db 基座）
-├─ migrations/          Alembic（环境已接好，暂无迁移）
-├─ tests/unit/          单元测试
+│  ├─ shared/           配置、日志、枚举（enums.py 是枚举单一来源）
+│  └─ core/             数据库基座、三张表的 ORM 模型、状态机（状态机下一步）
+├─ migrations/          Alembic；versions/ 下有首个迁移
+├─ tests/unit/          不需要数据库的单元测试
+├─ tests/integration/   需要本地 PG 的迁移与约束测试
 ├─ alembic.ini
 ├─ docker-compose.yml   只起 PG16
 ├─ pyproject.toml
@@ -32,6 +33,17 @@ gdc/
 ```
 
 依赖方向（第 15.1 章）：`shared ← core ← api`，不允许反向或循环依赖。
+
+## 数据模型（第 15.2.3 章）
+
+| 表 | 用途 | 关键约束 |
+|---|---|---|
+| `projects` | 项目（= 记忆 M1 作用域） | `key` 唯一；`engine` CHECK |
+| `tasks` | 任务主表 | `state` / `level` CHECK（值来自枚举）；`trace_id` 唯一；`rev` 乐观锁 |
+| `task_events` | 事件日志（唯一事实源） | `(task_id, rev)` 唯一；`idempotency_key` 唯一；`base_rev` 乐观锁 |
+
+Demo 单用户，`teams` 表不建：`projects.team_id` 先留字段、不建外键（ADR-88）。
+枚举值在 `packages/shared/enums.py`，DB 侧是 `text + CHECK`，不建 PG enum 类型。
 
 ## 快速开始
 
@@ -49,11 +61,14 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 
-# 4. 起 API
+# 4. 建表
+alembic upgrade head
+
+# 5. 起 API
 python -m uvicorn api.main:app --reload \
   --loop shared.eventloop:selector_loop_factory --port 8080
 
-# 5. 验证
+# 6. 验证
 curl http://127.0.0.1:8080/health
 ```
 
@@ -74,13 +89,25 @@ Windows PowerShell 没有 `make` 时，直接用上面的原生命令；有 make
 
 `/docs` 是自动生成的 OpenAPI 页面，契约与实现同源。
 
+## 迁移
+
+```bash
+alembic upgrade head     # 建/升级表
+alembic downgrade -1     # 回退一步（首个迁移支持 downgrade base）
+alembic current          # 当前版本
+```
+
 ## 测试
 
 ```bash
-pytest          # 单元测试，无需数据库
-ruff check .    # 静态检查
+pytest                 # 单元测试，不需要数据库
+pytest -m integration  # 迁移与约束测试：重建 gdc_test 库并跑 upgrade head
+ruff check .           # 静态检查
 mypy apps packages
 ```
+
+集成测试默认不跑（`addopts` 里排除了 `integration` 标记）；
+可用 `GDC_TEST_PG_DSN` 指向别的测试库，测试会先 drop 再 create。
 
 ## 约定
 

@@ -3,8 +3,9 @@
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import create_engine, pool
 
+import core.models  # noqa: F401  # 导入以把表注册到 Base.metadata
 from core.db import Base
 from shared.settings import get_settings
 
@@ -17,8 +18,8 @@ target_metadata = Base.metadata
 
 
 def _database_url() -> str:
-    # configparser 会做 % 插值，密码里的 % 需要转义
-    return get_settings().pg_dsn.replace("%", "%%")
+    # 测试/脚本可用 config.set_main_option("sqlalchemy.url", ...) 覆盖
+    return config.get_main_option("sqlalchemy.url") or get_settings().pg_dsn
 
 
 def run_migrations_offline() -> None:
@@ -34,13 +35,7 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    section = config.get_section(config.config_ini_section, {})
-    section["sqlalchemy.url"] = _database_url()
-    connectable = engine_from_config(
-        section,
-        prefix="sqlalchemy.",
-        poolclass=pool.NullPool,
-    )
+    connectable = create_engine(_database_url(), poolclass=pool.NullPool)
 
     with connectable.connect() as connection:
         context.configure(
