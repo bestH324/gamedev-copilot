@@ -196,6 +196,8 @@ make demo DEMO_ARGS="--port 8081"         # 用 make 传参
 
 ### 备份录屏
 
+![演示录屏：按 16.4 脚本自动点一遍的 10 帧](docs/demo-walkthrough.gif)
+
 `docs/demo-walkthrough.gif`（10 帧，约 0.9 MB）是按 16.4 脚本用无头 Edge
 真的点一遍、逐帧截图合成的，不依赖人手也不依赖屏幕录制软件：
 
